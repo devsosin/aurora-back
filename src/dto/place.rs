@@ -1,0 +1,44 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize)]
+pub struct MapPlacesRequest {
+    pub bounds: MapBounds,
+    pub categories: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MapBounds {
+    pub north: f64,
+    pub south: f64,
+    pub east: f64,
+    pub west: f64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacePinResponse {
+    pub id: i32,
+    pub name: String,
+    pub category: String,
+    pub lat: f64,
+    pub lng: f64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceMentionResponse {
+    pub article_id: i64,
+    pub article_title: String,
+    pub article_link: String,
+    pub summary: Option<String>,
+    pub quality_score: Option<f32>,
+    pub review_context: Option<String>,
+    pub sequence: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PaginationQuery {
+    pub page: Option<i64>,
+    #[serde(rename = "pageSize")]
+    pub page_size: Option<i64>,
+}

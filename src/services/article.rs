@@ -1,0 +1,309 @@
+use anyhow::Context;
+use sqlx::{FromRow, PgPool};
+
+use crate::{
+    dto::article::{
+        ArticleDetailResponse, ArticleRouteResponse, ArticleSummaryResponse, RoutePoint,
+        SearchArticlesRequest, SearchArticlesResponse,
+    },
+    error::{AppError, AppResult},
+};
+
+const DEFAULT_PAGE_SIZE: i64 = 10;
+const MAX_PAGE_SIZE: i64 = 50;
+
+#[derive(Debug, FromRow)]
+struct ArticleSummaryRow {
+    id: i64,
+    title: String,
+    link: String,
+    summary: Option<String>,
+    continent: Option<String>,
+    country: Option<String>,
+    city: Option<String>,
+    quality: Option<f32>,
+    keywords: Option<Vec<String>>,
+}
+
+#[derive(Debug, FromRow)]
+struct ArticleDetailRow {
+    id: i64,
+    title: String,
+    link: String,
+    summary: Option<String>,
+    continent: Option<String>,
+    country: Option<String>,
+    city: Option<String>,
+    post_type: Option<String>,
+    companion: Option<String>,
+    duration: Option<String>,
+    budget_level: Option<String>,
+    best_season: Option<String>,
+    quality: Option<f32>,
+    keywords: Option<Vec<String>>,
+}
+
+#[derive(Debug, FromRow)]
+struct RouteRow {
+    sequence: Option<i32>,
+    place_id: i32,
+    lat: f64,
+    lng: f64,
+    name: String,
+}
+
+pub async fn search_articles(
+    db: &PgPool,
+    req: SearchArticlesRequest,
+) -> AppResult<SearchArticlesResponse> {
+    let page = req.page.unwrap_or(0).max(0);
+    let page_size = req
+        .page_size
+        .unwrap_or(DEFAULT_PAGE_SIZE)
+        .min(MAX_PAGE_SIZE)
+        .max(1);
+    let offset = page * page_size;
+
+    // Extract BBox (west, south, east, north for ST_MakeEnvelope)
+    let (west, south, east, north) = match &req.bounds {
+        Some(b) => (Some(b.west), Some(b.south), Some(b.east), Some(b.north)),
+        None => (None, None, None, None),
+    };
+
+    let filters = req.filters.as_ref();
+    let continent = filters.and_then(|f| f.continent.as_deref());
+    let country = filters.and_then(|f| f.country.as_deref());
+    let city = filters.and_then(|f| f.city.as_deref());
+    let post_type = filters.and_then(|f| f.post_type.as_deref());
+    let companion = filters.and_then(|f| f.companion.as_deref());
+    let duration = filters.and_then(|f| f.duration.as_deref());
+    let budget = filters.and_then(|f| f.budget.as_deref());
+    let best_season = filters.and_then(|f| f.best_season.as_deref());
+    let keyword = filters.and_then(|f| f.keyword.as_deref());
+
+    let themes: Option<Vec<String>> = filters
+        .and_then(|f| f.themes.as_ref())
+        .filter(|t| !t.is_empty())
+        .cloned();
+
+    let rows = sqlx::query_as::<_, ArticleSummaryRow>(
+        r#"
+        SELECT DISTINCT
+            a.id, a.title, a.link, a.summary,
+            a.continent, a.country, a.city,
+            a.quality, a.keywords
+        FROM tb_article_metadata a
+        INNER JOIN tb_mentioned_place mp ON mp.article_id = a.id
+        INNER JOIN tb_place p ON p.id = mp.place_id
+        WHERE
+            -- BBox filter: pass west=NULL to skip
+            ($1::double precision IS NULL
+                OR p.geom && ST_MakeEnvelope($1, $2, $3, $4, 4326))
+            -- Text filters (NULL = no filter)
+            AND ($5::text IS NULL OR a.continent = $5)
+            AND ($6::text IS NULL OR a.country = $6)
+            AND ($7::text IS NULL OR a.city = $7)
+            AND ($8::text IS NULL OR a.post_type = $8)
+            AND ($9::text IS NULL OR a.companion = $9)
+            AND ($10::text IS NULL OR a.duration = $10)
+            AND ($11::text IS NULL OR a.budget_level = $11)
+            AND ($12::text IS NULL OR a.best_season = $12)
+            -- Full-text search
+            AND ($13::text IS NULL
+                OR a.search_vector @@ plainto_tsquery('simple', $13))
+            -- Theme AND filter: article must have ALL selected themes
+            AND (
+                $14::text[] IS NULL
+                OR (
+                    SELECT COUNT(DISTINCT t.id)
+                    FROM tb_theme_meta tm
+                    JOIN tb_theme t ON t.id = tm.theme_id
+                    WHERE tm.article_id = a.id
+                      AND t.name = ANY($14)
+                ) = cardinality($14::text[])
+            )
+        ORDER BY a.quality DESC NULLS LAST
+        LIMIT $15 OFFSET $16
+        "#,
+    )
+    .bind(west)
+    .bind(south)
+    .bind(east)
+    .bind(north)
+    .bind(continent)
+    .bind(country)
+    .bind(city)
+    .bind(post_type)
+    .bind(companion)
+    .bind(duration)
+    .bind(budget)
+    .bind(best_season)
+    .bind(keyword)
+    .bind(themes.clone())
+    .bind(page_size)
+    .bind(offset)
+    .fetch_all(db)
+    .await
+    .context("아티클 검색 중 오류가 발생했습니다.")?;
+
+    // Total count with same filters (without LIMIT/OFFSET)
+    let total: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(DISTINCT a.id)
+        FROM tb_article_metadata a
+        INNER JOIN tb_mentioned_place mp ON mp.article_id = a.id
+        INNER JOIN tb_place p ON p.id = mp.place_id
+        WHERE
+            ($1::double precision IS NULL
+                OR p.geom && ST_MakeEnvelope($1, $2, $3, $4, 4326))
+            AND ($5::text IS NULL OR a.continent = $5)
+            AND ($6::text IS NULL OR a.country = $6)
+            AND ($7::text IS NULL OR a.city = $7)
+            AND ($8::text IS NULL OR a.post_type = $8)
+            AND ($9::text IS NULL OR a.companion = $9)
+            AND ($10::text IS NULL OR a.duration = $10)
+            AND ($11::text IS NULL OR a.budget_level = $11)
+            AND ($12::text IS NULL OR a.best_season = $12)
+            AND ($13::text IS NULL
+                OR a.search_vector @@ plainto_tsquery('simple', $13))
+            AND (
+                $14::text[] IS NULL
+                OR (
+                    SELECT COUNT(DISTINCT t.id)
+                    FROM tb_theme_meta tm
+                    JOIN tb_theme t ON t.id = tm.theme_id
+                    WHERE tm.article_id = a.id
+                      AND t.name = ANY($14)
+                ) = cardinality($14::text[])
+            )
+        "#,
+    )
+    .bind(west)
+    .bind(south)
+    .bind(east)
+    .bind(north)
+    .bind(continent)
+    .bind(country)
+    .bind(city)
+    .bind(post_type)
+    .bind(companion)
+    .bind(duration)
+    .bind(budget)
+    .bind(best_season)
+    .bind(keyword)
+    .bind(themes)
+    .fetch_one(db)
+    .await
+    .context("아티클 총 개수 조회 중 오류가 발생했습니다.")?;
+
+    let articles: Vec<ArticleSummaryResponse> = rows
+        .into_iter()
+        .map(|r| ArticleSummaryResponse {
+            id: r.id,
+            title: r.title,
+            link: r.link,
+            summary: r.summary,
+            continent: r.continent,
+            country: r.country,
+            city: r.city,
+            quality: r.quality,
+            keywords: r.keywords,
+        })
+        .collect();
+
+    let has_more = offset + (articles.len() as i64) < total;
+
+    Ok(SearchArticlesResponse {
+        articles,
+        has_more,
+        total,
+    })
+}
+
+pub async fn get_article(db: &PgPool, id: i64) -> AppResult<ArticleDetailResponse> {
+    let row = sqlx::query_as::<_, ArticleDetailRow>(
+        r#"
+        SELECT id, title, link, summary,
+               continent, country, city,
+               post_type, companion, duration, budget_level, best_season,
+               quality, keywords
+        FROM tb_article_metadata
+        WHERE id = $1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .context("아티클 조회 중 오류가 발생했습니다.")?
+    .ok_or_else(|| AppError::NotFound(format!("아티클 {}을 찾을 수 없습니다.", id)))?;
+
+    Ok(ArticleDetailResponse {
+        id: row.id,
+        title: row.title,
+        link: row.link,
+        summary: row.summary,
+        continent: row.continent,
+        country: row.country,
+        city: row.city,
+        post_type: row.post_type,
+        companion: row.companion,
+        duration: row.duration,
+        budget_level: row.budget_level,
+        best_season: row.best_season,
+        quality: row.quality,
+        keywords: row.keywords,
+    })
+}
+
+pub async fn get_article_route(
+    db: &PgPool,
+    article_id: i64,
+) -> AppResult<ArticleRouteResponse> {
+    // Verify article exists
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tb_article_metadata WHERE id = $1)")
+            .bind(article_id)
+            .fetch_one(db)
+            .await
+            .context("아티클 존재 여부 확인 중 오류")?;
+
+    if !exists {
+        return Err(AppError::NotFound(format!(
+            "아티클 {}을 찾을 수 없습니다.",
+            article_id
+        )));
+    }
+
+    let rows = sqlx::query_as::<_, RouteRow>(
+        r#"
+        SELECT
+            mp.sequence,
+            p.id   AS place_id,
+            ST_Y(p.geom) AS lat,
+            ST_X(p.geom) AS lng,
+            p.name
+        FROM tb_mentioned_place mp
+        JOIN tb_place p ON p.id = mp.place_id
+        WHERE mp.article_id = $1
+        ORDER BY mp.sequence ASC NULLS LAST
+        "#,
+    )
+    .bind(article_id)
+    .fetch_all(db)
+    .await
+    .context("아티클 동선 조회 중 오류가 발생했습니다.")?;
+
+    let route = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| RoutePoint {
+            sequence: r.sequence.unwrap_or(i as i32 + 1),
+            place_id: r.place_id,
+            lat: r.lat,
+            lng: r.lng,
+            name: r.name,
+        })
+        .collect();
+
+    Ok(ArticleRouteResponse { article_id, route })
+}

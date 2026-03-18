@@ -1,0 +1,5 @@
+target*
+.env
+docs/*
+CLAUDE.md
+docker-compose.yml

@@ -1,0 +1,32 @@
+use axum::{
+    extract::{Path, Query, State},
+    Json,
+};
+
+use crate::{
+    dto::place::{MapPlacesRequest, PaginationQuery, PlaceMentionResponse, PlacePinResponse},
+    error::AppResult,
+    services,
+    AppState,
+};
+
+pub async fn get_map_places(
+    State(state): State<AppState>,
+    Json(payload): Json<MapPlacesRequest>,
+) -> AppResult<Json<Vec<PlacePinResponse>>> {
+    let places = services::place::get_map_places(&state.db, payload).await?;
+    Ok(Json(places))
+}
+
+pub async fn get_place_mentions(
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+    Query(pagination): Query<PaginationQuery>,
+) -> AppResult<Json<Vec<PlaceMentionResponse>>> {
+    let page = pagination.page.unwrap_or(0);
+    let page_size = pagination.page_size.unwrap_or(10);
+
+    let mentions =
+        services::place::get_place_mentions(&state.db, id, page, page_size).await?;
+    Ok(Json(mentions))
+}

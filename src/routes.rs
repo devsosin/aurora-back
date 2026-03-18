@@ -1,0 +1,48 @@
+use axum::{
+    routing::{get, post},
+    Router,
+};
+use tower_http::{cors::CorsLayer, trace::TraceLayer};
+
+use crate::{handlers, AppState};
+
+pub fn create_router(state: AppState) -> Router {
+    Router::new()
+        // Auth
+        .route("/v1/auth/signup", post(handlers::auth::signup))
+        .route("/v1/auth/login", post(handlers::auth::login))
+        // Articles
+        .route(
+            "/v1/articles/search",
+            post(handlers::article::search_articles),
+        )
+        .route("/v1/articles/:id", get(handlers::article::get_article))
+        .route(
+            "/v1/articles/:id/route",
+            get(handlers::article::get_article_route),
+        )
+        // Map & Places
+        .route("/v1/map/places", post(handlers::place::get_map_places))
+        .route(
+            "/v1/places/:id/mentions",
+            get(handlers::place::get_place_mentions),
+        )
+        // Bookmarks (JWT required — enforced via AuthUser extractor in handlers)
+        .route(
+            "/v1/bookmarks/folders",
+            get(handlers::bookmark::get_folders).post(handlers::bookmark::create_folder),
+        )
+        .route(
+            "/v1/bookmarks/folders/:id",
+            axum::routing::put(handlers::bookmark::update_folder)
+                .delete(handlers::bookmark::delete_folder),
+        )
+        .route(
+            "/v1/bookmarks",
+            get(handlers::bookmark::list_bookmarks)
+                .post(handlers::bookmark::create_bookmark),
+        )
+        .layer(TraceLayer::new_for_http())
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}

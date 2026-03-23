@@ -22,6 +22,7 @@ pub struct PlacePinResponse {
     pub category: String,
     pub lat: f64,
     pub lng: f64,
+    pub is_bookmarked: bool,
 }
 
 #[derive(Debug, Serialize)]

@@ -1,6 +1,13 @@
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
+#[derive(Debug, Deserialize)]
+pub struct OAuthCallbackQuery {
+    pub code: String,
+    #[allow(dead_code)]
+    pub state: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct SignupRequest {

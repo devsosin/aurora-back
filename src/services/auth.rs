@@ -118,7 +118,7 @@ pub async fn login(
     })
 }
 
-fn create_token(user_id: i64, secret: &str, expiry_hours: i64) -> AppResult<String> {
+pub(crate) fn create_token(user_id: i64, secret: &str, expiry_hours: i64) -> AppResult<String> {
     let exp = (Utc::now() + chrono::Duration::hours(expiry_hours)).timestamp() as usize;
     let claims = Claims {
         sub: user_id.to_string(),

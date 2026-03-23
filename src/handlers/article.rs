@@ -5,26 +5,29 @@ use axum::{
 
 use crate::{
     dto::article::{
-        ArticleDetailResponse, ArticleRouteResponse, SearchArticlesRequest,
+        ArticleRouteResponse, ArticleSummaryResponse, SearchArticlesRequest,
         SearchArticlesResponse,
     },
     error::AppResult,
+    middleware::auth::OptionalAuthUser,
     services,
     AppState,
 };
 
 pub async fn search_articles(
     State(state): State<AppState>,
+    OptionalAuthUser(auth): OptionalAuthUser,
     Json(payload): Json<SearchArticlesRequest>,
 ) -> AppResult<Json<SearchArticlesResponse>> {
-    let articles = services::article::search_articles(&state.db, payload).await?;
+    let user_id = auth.map(|u| u.user_id);
+    let articles = services::article::search_articles(&state.db, payload, user_id).await?;
     Ok(Json(articles))
 }
 
 pub async fn get_article(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-) -> AppResult<Json<ArticleDetailResponse>> {
+) -> AppResult<Json<ArticleSummaryResponse>> {
     let article = services::article::get_article(&state.db, id).await?;
     Ok(Json(article))
 }

@@ -20,6 +20,10 @@ pub struct AuthUser {
     pub user_id: i64,
 }
 
+/// Optional auth extractor — returns None if no/invalid token (no error).
+/// Use in handler signatures: `auth_user: OptionalAuthUser`
+pub struct OptionalAuthUser(pub Option<AuthUser>);
+
 #[async_trait]
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = AppError;
@@ -56,5 +60,18 @@ impl FromRequestParts<AppState> for AuthUser {
             .map_err(|_| AppError::Unauthorized("잘못된 토큰 페이로드입니다.".to_string()))?;
 
         Ok(AuthUser { user_id })
+    }
+}
+
+#[async_trait]
+impl FromRequestParts<AppState> for OptionalAuthUser {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let inner = AuthUser::from_request_parts(parts, state).await.ok();
+        Ok(OptionalAuthUser(inner))
     }
 }

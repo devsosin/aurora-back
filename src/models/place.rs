@@ -15,6 +15,7 @@ pub struct Place {
 pub struct PlaceWithCoords {
     pub id: i32,
     pub name: String,
+    pub google_name: Option<String>,
     pub category: String,
     pub lat: f64,
     pub lng: f64,

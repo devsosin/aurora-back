@@ -11,6 +11,11 @@ pub fn create_router(state: AppState) -> Router {
         // Auth
         .route("/v1/auth/signup", post(handlers::auth::signup))
         .route("/v1/auth/login", post(handlers::auth::login))
+        .route("/v1/auth/oauth/:provider", get(handlers::auth::oauth_url))
+        .route(
+            "/v1/auth/oauth/:provider/callback",
+            get(handlers::auth::oauth_callback),
+        )
         // Articles
         .route(
             "/v1/articles/search",
@@ -41,6 +46,10 @@ pub fn create_router(state: AppState) -> Router {
             "/v1/bookmarks",
             get(handlers::bookmark::list_bookmarks)
                 .post(handlers::bookmark::create_bookmark),
+        )
+        .route(
+            "/v1/bookmarks/:id",
+            axum::routing::delete(handlers::bookmark::delete_bookmark),
         )
         .layer(TraceLayer::new_for_http())
         .layer(CorsLayer::permissive())

@@ -31,6 +31,7 @@ struct PlaceMentionRow {
 pub async fn get_map_places(
     db: &PgPool,
     req: MapPlacesRequest,
+    user_id: Option<i64>,
 ) -> AppResult<Vec<PlacePinResponse>> {
     let b = &req.bounds;
     let categories = req
@@ -62,9 +63,29 @@ pub async fn get_map_places(
     .await
     .context("지도 장소 조회 중 오류가 발생했습니다.")?;
 
+    let bookmarked_ids: std::collections::HashSet<i32> = if let Some(uid) = user_id {
+        let place_ids: Vec<i32> = rows.iter().map(|r| r.id).collect();
+        sqlx::query_scalar(
+            r#"
+            SELECT place_id FROM tb_bookmark
+            WHERE user_id = $1 AND place_id = ANY($2) AND bookmark_type = 'PLACE'
+            "#,
+        )
+        .bind(uid)
+        .bind(&place_ids)
+        .fetch_all(db)
+        .await
+        .context("장소 북마크 확인 중 오류가 발생했습니다.")?
+        .into_iter()
+        .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+
     Ok(rows
         .into_iter()
         .map(|r| PlacePinResponse {
+            is_bookmarked: bookmarked_ids.contains(&r.id),
             id: r.id,
             name: r.name,
             category: r.category,

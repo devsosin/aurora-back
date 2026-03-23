@@ -68,19 +68,25 @@ pub async fn list_bookmarks(
     auth_user: AuthUser,
     Query(params): Query<ListBookmarksQuery>,
 ) -> AppResult<Json<BookmarkListResponse>> {
-    let page = params.page.unwrap_or(0);
-    let page_size = params.page_size.unwrap_or(20);
-
     let result = services::bookmark::list_bookmarks(
         &state.db,
         auth_user.user_id,
         params.bookmark_type.as_deref(),
         params.folder_id,
-        page,
-        page_size,
+        params.page.unwrap_or(0),
+        params.page_size.unwrap_or(20),
     )
     .await?;
     Ok(Json(result))
+}
+
+pub async fn delete_bookmark(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Path(id): Path<i64>,
+) -> AppResult<StatusCode> {
+    services::bookmark::delete_bookmark(&state.db, auth_user.user_id, id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn create_bookmark(

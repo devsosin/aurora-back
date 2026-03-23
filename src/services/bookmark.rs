@@ -2,9 +2,12 @@ use anyhow::Context;
 use sqlx::{FromRow, PgPool};
 
 use crate::{
-    dto::bookmark::{
-        BookmarkFolderResponse, BookmarkListResponse, BookmarkResponse, CreateBookmarkRequest,
-        CreateFolderRequest, UpdateFolderRequest,
+    dto::{
+        article::ArticleListItem,
+        bookmark::{
+            BookmarkFolderResponse, BookmarkItem, BookmarkListResponse, BookmarkResponse,
+            BookmarkedPlaceItem, CreateBookmarkRequest, CreateFolderRequest, UpdateFolderRequest,
+        },
     },
     error::{AppError, AppResult},
 };
@@ -24,6 +27,30 @@ struct BookmarkRow {
     article_id: Option<i64>,
     place_id: Option<i32>,
     folder_id: Option<i64>,
+}
+
+#[derive(Debug, FromRow)]
+struct BookmarkWithDetailRow {
+    id: i64,
+    bookmark_type: String,
+    article_id: Option<i64>,
+    place_id: Option<i32>,
+    folder_id: Option<i64>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    // article fields (NULL when bookmark_type = 'PLACE')
+    article_thumbnail: Option<String>,
+    article_title: Option<String>,
+    article_summary: Option<String>,
+    article_quality: Option<f32>,
+    article_keywords: Option<Vec<String>>,
+    // place fields (NULL when bookmark_type = 'ARTICLE')
+    place_name: Option<String>,
+    place_google_name: Option<String>,
+    place_category: Option<String>,
+    place_lat: Option<f64>,
+    place_lng: Option<f64>,
+    place_rating: Option<f32>,
+    place_formatted_address: Option<String>,
 }
 
 pub async fn get_folders(db: &PgPool, user_id: i64) -> AppResult<Vec<BookmarkFolderResponse>> {
@@ -114,14 +141,34 @@ pub async fn list_bookmarks(
     let page_size = page_size.min(MAX_PAGE_SIZE).max(1);
     let offset = page.max(0) * page_size;
 
-    let rows = sqlx::query_as::<_, BookmarkRow>(
+    let rows = sqlx::query_as::<_, BookmarkWithDetailRow>(
         r#"
-        SELECT id, bookmark_type, article_id, place_id, folder_id
-        FROM tb_bookmark
-        WHERE user_id = $1
-          AND ($2::text IS NULL OR bookmark_type = $2)
-          AND ($3::bigint IS NULL OR folder_id = $3)
-        ORDER BY created_at DESC
+        SELECT
+            b.id,
+            b.bookmark_type,
+            b.article_id,
+            b.place_id,
+            b.folder_id,
+            b.created_at,
+            a.thumbnail          AS article_thumbnail,
+            a.title              AS article_title,
+            a.summary            AS article_summary,
+            a.quality            AS article_quality,
+            a.keywords           AS article_keywords,
+            p.name               AS place_name,
+            p.google_name        AS place_google_name,
+            p.category           AS place_category,
+            ST_Y(p.geom)         AS place_lat,
+            ST_X(p.geom)         AS place_lng,
+            p.rating             AS place_rating,
+            p.formatted_address  AS place_formatted_address
+        FROM tb_bookmark b
+        LEFT JOIN tb_article_metadata a ON a.id = b.article_id
+        LEFT JOIN tb_place p ON p.id = b.place_id
+        WHERE b.user_id = $1
+          AND ($2::text IS NULL OR b.bookmark_type = $2)
+          AND ($3::bigint IS NULL OR b.folder_id = $3)
+        ORDER BY b.created_at DESC
         LIMIT $4 OFFSET $5
         "#,
     )
@@ -150,20 +197,68 @@ pub async fn list_bookmarks(
     .await
     .context("북마크 총 개수 조회 중 오류가 발생했습니다.")?;
 
-    let bookmarks: Vec<BookmarkResponse> = rows
+    let bookmarks: Vec<BookmarkItem> = rows
         .into_iter()
-        .map(|r| BookmarkResponse {
-            id: r.id,
-            bookmark_type: r.bookmark_type,
-            article_id: r.article_id,
-            place_id: r.place_id,
-            folder_id: r.folder_id,
+        .map(|r| {
+            let target_id = r
+                .article_id
+                .unwrap_or_else(|| r.place_id.unwrap_or(0) as i64);
+
+            let article = r.article_title.map(|title| ArticleListItem {
+                id: r.article_id.unwrap_or(0),
+                thumbnail: r.article_thumbnail,
+                title,
+                summary: r.article_summary.unwrap_or_default(),
+                quality: r.article_quality.unwrap_or(0.0),
+                keywords: r.article_keywords.unwrap_or_default(),
+                is_bookmarked: true,
+            });
+
+            let place = r.place_name.map(|name| BookmarkedPlaceItem {
+                id: r.place_id.unwrap_or(0),
+                name,
+                google_name: r.place_google_name,
+                category: r.place_category.unwrap_or_default(),
+                lat: r.place_lat.unwrap_or(0.0),
+                lng: r.place_lng.unwrap_or(0.0),
+                rating: r.place_rating,
+                formatted_address: r.place_formatted_address,
+            });
+
+            BookmarkItem {
+                id: r.id,
+                bookmark_type: r.bookmark_type,
+                target_id,
+                folder_id: r.folder_id,
+                saved_at: r.created_at,
+                article,
+                place,
+            }
         })
         .collect();
 
     let has_more = offset + (bookmarks.len() as i64) < total;
-
     Ok(BookmarkListResponse { bookmarks, has_more, total })
+}
+
+pub async fn delete_bookmark(db: &PgPool, user_id: i64, bookmark_id: i64) -> AppResult<()> {
+    let affected = sqlx::query(
+        "DELETE FROM tb_bookmark WHERE id = $1 AND user_id = $2",
+    )
+    .bind(bookmark_id)
+    .bind(user_id)
+    .execute(db)
+    .await
+    .context("북마크 삭제 중 오류가 발생했습니다.")?
+    .rows_affected();
+
+    if affected == 0 {
+        return Err(AppError::NotFound(
+            "북마크를 찾을 수 없거나 접근 권한이 없습니다.".to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
 pub async fn create_bookmark(

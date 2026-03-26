@@ -1,6 +1,9 @@
-use aurora_back::{config::AppConfig, routes, AppState};
+use std::net::SocketAddr;
+
+use backend::{config::AppConfig, routes, AppState};
 use dotenvy::dotenv;
 use sqlx::postgres::PgPoolOptions;
+use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
@@ -27,8 +30,9 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState { db, config };
     let app = routes::create_router(state);
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3001").await?;
-    tracing::info!("Aurora backend listening on {}", listener.local_addr()?);
+    let addr = SocketAddr::from(([0, 0, 0, 0], 3000));
+    info!("listening on {}", addr);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
 
     Ok(())

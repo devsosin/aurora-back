@@ -17,11 +17,14 @@ pub struct MapBounds {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlacePinResponse {
-    pub id: i32,
-    pub name: String,
-    pub category: String,
+    /// None when this entry represents a cluster of multiple places
+    pub id: Option<i32>,
+    pub name: Option<String>,
+    pub category: Option<String>,
     pub lat: f64,
     pub lng: f64,
+    /// Number of places in this cluster (1 = individual place)
+    pub count: i32,
     pub is_bookmarked: bool,
 }
 

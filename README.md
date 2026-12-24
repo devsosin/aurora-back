@@ -50,3 +50,14 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+## Deployment
+
+Images are built by CI and published to `ghcr.io/devsosin/aurora-back`. Deploying and going back: [DEPLOY.md](DEPLOY.md).
+
+Check the image locally:
+
+```bash
+docker build -t aurora-back .
+scripts/smoke-image.sh aurora-back
+```

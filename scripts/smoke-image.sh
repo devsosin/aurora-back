@@ -4,7 +4,7 @@
 set -euo pipefail
 
 image=$1
-name=smoke-$$
+name=smoke-$$-$RANDOM
 
 cleanup() {
     docker rm -f -v "$name-app" "$name-db" > /dev/null 2>&1 || true

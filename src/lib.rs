@@ -7,8 +7,9 @@ pub mod models;
 pub mod routes;
 pub mod services;
 
-use config::AppConfig;
 use sqlx::PgPool;
+
+use config::AppConfig;
 
 #[derive(Clone)]
 pub struct AppState {

@@ -1,0 +1,5 @@
+# sqlx 0.7.4 does not compile on newer toolchains (never type fallback in sqlx-postgres).
+[toolchain]
+channel = "1.91"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

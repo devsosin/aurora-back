@@ -10,9 +10,13 @@ use validator::Validate;
 use crate::{
     dto::auth::{AuthResponse, LoginRequest, OAuthCallbackQuery, SignupRequest},
     error::{AppError, AppResult},
-    services,
-    AppState,
+    services, AppState,
 };
+
+#[derive(Deserialize)]
+pub struct OAuthUrlQuery {
+    pub redirect_uri: String,
+}
 
 pub async fn signup(
     State(state): State<AppState>,
@@ -44,11 +48,6 @@ pub async fn login(
     Ok(Json(response))
 }
 
-#[derive(Deserialize)]
-pub struct OAuthUrlQuery {
-    pub redirect_uri: String,
-}
-
 /// Redirects the browser to the provider's OAuth authorization page.
 /// `redirect_uri` (frontend callback URL) is stored in the OAuth `state` param.
 pub async fn oauth_url(
@@ -56,8 +55,7 @@ pub async fn oauth_url(
     Path(provider): Path<String>,
     Query(params): Query<OAuthUrlQuery>,
 ) -> AppResult<Redirect> {
-    let auth_url =
-        services::oauth::get_auth_url(&provider, &params.redirect_uri, &state.config)?;
+    let auth_url = services::oauth::get_auth_url(&provider, &params.redirect_uri, &state.config)?;
     Ok(Redirect::temporary(&auth_url))
 }
 

@@ -5,13 +5,11 @@ use axum::{
 
 use crate::{
     dto::article::{
-        ArticleRouteResponse, ArticleSummaryResponse, SearchArticlesRequest,
-        SearchArticlesResponse,
+        ArticleRouteResponse, ArticleSummaryResponse, SearchArticlesRequest, SearchArticlesResponse,
     },
     error::AppResult,
     middleware::auth::OptionalAuthUser,
-    services,
-    AppState,
+    services, AppState,
 };
 
 pub async fn search_articles(

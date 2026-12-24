@@ -44,8 +44,7 @@ pub fn create_router(state: AppState) -> Router {
         )
         .route(
             "/v1/bookmarks",
-            get(handlers::bookmark::list_bookmarks)
-                .post(handlers::bookmark::create_bookmark),
+            get(handlers::bookmark::list_bookmarks).post(handlers::bookmark::create_bookmark),
         )
         .route(
             "/v1/bookmarks/:id",

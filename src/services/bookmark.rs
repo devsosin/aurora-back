@@ -64,7 +64,10 @@ pub async fn get_folders(db: &PgPool, user_id: i64) -> AppResult<Vec<BookmarkFol
 
     Ok(rows
         .into_iter()
-        .map(|r| BookmarkFolderResponse { id: r.id, name: r.name })
+        .map(|r| BookmarkFolderResponse {
+            id: r.id,
+            name: r.name,
+        })
         .collect())
 }
 
@@ -82,7 +85,10 @@ pub async fn create_folder(
     .await
     .context("폴더 생성 중 오류가 발생했습니다.")?;
 
-    Ok(BookmarkFolderResponse { id: row.id, name: row.name })
+    Ok(BookmarkFolderResponse {
+        id: row.id,
+        name: row.name,
+    })
 }
 
 pub async fn update_folder(
@@ -107,19 +113,20 @@ pub async fn update_folder(
     .context("폴더 수정 중 오류가 발생했습니다.")?
     .ok_or_else(|| AppError::NotFound("폴더를 찾을 수 없거나 접근 권한이 없습니다.".to_string()))?;
 
-    Ok(BookmarkFolderResponse { id: row.id, name: row.name })
+    Ok(BookmarkFolderResponse {
+        id: row.id,
+        name: row.name,
+    })
 }
 
 pub async fn delete_folder(db: &PgPool, user_id: i64, folder_id: i64) -> AppResult<()> {
-    let affected = sqlx::query(
-        "DELETE FROM tb_bookmark_folder WHERE id = $1 AND user_id = $2",
-    )
-    .bind(folder_id)
-    .bind(user_id)
-    .execute(db)
-    .await
-    .context("폴더 삭제 중 오류가 발생했습니다.")?
-    .rows_affected();
+    let affected = sqlx::query("DELETE FROM tb_bookmark_folder WHERE id = $1 AND user_id = $2")
+        .bind(folder_id)
+        .bind(user_id)
+        .execute(db)
+        .await
+        .context("폴더 삭제 중 오류가 발생했습니다.")?
+        .rows_affected();
 
     if affected == 0 {
         return Err(AppError::NotFound(
@@ -138,7 +145,7 @@ pub async fn list_bookmarks(
     page: i64,
     page_size: i64,
 ) -> AppResult<BookmarkListResponse> {
-    let page_size = page_size.min(MAX_PAGE_SIZE).max(1);
+    let page_size = page_size.clamp(1, MAX_PAGE_SIZE);
     let offset = page.max(0) * page_size;
 
     let rows = sqlx::query_as::<_, BookmarkWithDetailRow>(
@@ -238,19 +245,21 @@ pub async fn list_bookmarks(
         .collect();
 
     let has_more = offset + (bookmarks.len() as i64) < total;
-    Ok(BookmarkListResponse { bookmarks, has_more, total })
+    Ok(BookmarkListResponse {
+        bookmarks,
+        has_more,
+        total,
+    })
 }
 
 pub async fn delete_bookmark(db: &PgPool, user_id: i64, bookmark_id: i64) -> AppResult<()> {
-    let affected = sqlx::query(
-        "DELETE FROM tb_bookmark WHERE id = $1 AND user_id = $2",
-    )
-    .bind(bookmark_id)
-    .bind(user_id)
-    .execute(db)
-    .await
-    .context("북마크 삭제 중 오류가 발생했습니다.")?
-    .rows_affected();
+    let affected = sqlx::query("DELETE FROM tb_bookmark WHERE id = $1 AND user_id = $2")
+        .bind(bookmark_id)
+        .bind(user_id)
+        .execute(db)
+        .await
+        .context("북마크 삭제 중 오류가 발생했습니다.")?
+        .rows_affected();
 
     if affected == 0 {
         return Err(AppError::NotFound(

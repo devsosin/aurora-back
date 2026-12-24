@@ -1,8 +1,4 @@
-use axum::{
-    async_trait,
-    extract::FromRequestParts,
-    http::request::Parts,
-};
+use axum::{async_trait, extract::FromRequestParts, http::request::Parts};
 use jsonwebtoken::{decode, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 
@@ -20,10 +16,6 @@ pub struct AuthUser {
     pub user_id: i64,
 }
 
-/// Optional auth extractor — returns None if no/invalid token (no error).
-/// Use in handler signatures: `auth_user: OptionalAuthUser`
-pub struct OptionalAuthUser(pub Option<AuthUser>);
-
 #[async_trait]
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = AppError;
@@ -36,15 +28,13 @@ impl FromRequestParts<AppState> for AuthUser {
             .headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                AppError::Unauthorized("인증 토큰이 필요합니다.".to_string())
-            })?;
+            .ok_or_else(|| AppError::Unauthorized("인증 토큰이 필요합니다.".to_string()))?;
 
-        let token = auth_header
-            .strip_prefix("Bearer ")
-            .ok_or_else(|| {
-                AppError::Unauthorized("잘못된 토큰 형식입니다. Bearer <token> 형식으로 전송해주세요.".to_string())
-            })?;
+        let token = auth_header.strip_prefix("Bearer ").ok_or_else(|| {
+            AppError::Unauthorized(
+                "잘못된 토큰 형식입니다. Bearer <token> 형식으로 전송해주세요.".to_string(),
+            )
+        })?;
 
         let token_data = decode::<Claims>(
             token,
@@ -62,6 +52,10 @@ impl FromRequestParts<AppState> for AuthUser {
         Ok(AuthUser { user_id })
     }
 }
+
+/// Optional auth extractor — returns None if no/invalid token (no error).
+/// Use in handler signatures: `auth_user: OptionalAuthUser`
+pub struct OptionalAuthUser(pub Option<AuthUser>);
 
 #[async_trait]
 impl FromRequestParts<AppState> for OptionalAuthUser {

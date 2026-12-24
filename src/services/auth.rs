@@ -16,13 +16,11 @@ pub async fn signup(
     req: SignupRequest,
 ) -> AppResult<AuthResponse> {
     // Check for duplicate email
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM tb_user WHERE email = $1)",
-    )
-    .bind(&req.email)
-    .fetch_one(db)
-    .await
-    .context("이메일 중복 확인 중 오류가 발생했습니다.")?;
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tb_user WHERE email = $1)")
+        .bind(&req.email)
+        .fetch_one(db)
+        .await
+        .context("이메일 중복 확인 중 오류가 발생했습니다.")?;
 
     if exists {
         return Err(AppError::Validation(
@@ -30,8 +28,8 @@ pub async fn signup(
         ));
     }
 
-    let password_hash = bcrypt::hash(&req.password, bcrypt::DEFAULT_COST)
-        .context("비밀번호 해시 생성 실패")?;
+    let password_hash =
+        bcrypt::hash(&req.password, bcrypt::DEFAULT_COST).context("비밀번호 해시 생성 실패")?;
 
     let row = sqlx::query_as::<_, (i64, String, String, Option<String>)>(
         r#"
@@ -71,11 +69,7 @@ pub async fn signup(
     })
 }
 
-pub async fn login(
-    db: &PgPool,
-    config: &AppConfig,
-    req: LoginRequest,
-) -> AppResult<AuthResponse> {
+pub async fn login(db: &PgPool, config: &AppConfig, req: LoginRequest) -> AppResult<AuthResponse> {
     let row = sqlx::query_as::<_, (i64, String, String, Option<String>, Option<String>)>(
         "SELECT id, email, nickname, profile_image_url, password_hash FROM tb_user WHERE email = $1",
     )

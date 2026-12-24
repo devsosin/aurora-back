@@ -145,7 +145,7 @@ pub async fn list_bookmarks(
     page: i64,
     page_size: i64,
 ) -> AppResult<BookmarkListResponse> {
-    let page_size = page_size.min(MAX_PAGE_SIZE).max(1);
+    let page_size = page_size.clamp(1, MAX_PAGE_SIZE);
     let offset = page.max(0) * page_size;
 
     let rows = sqlx::query_as::<_, BookmarkWithDetailRow>(

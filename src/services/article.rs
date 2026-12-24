@@ -78,8 +78,7 @@ pub async fn search_articles(
     let page_size = req
         .page_size
         .unwrap_or(DEFAULT_PAGE_SIZE)
-        .min(MAX_PAGE_SIZE)
-        .max(1);
+        .clamp(1, MAX_PAGE_SIZE);
     let offset = page * page_size;
 
     let (west, south, east, north) = match &req.bounds {

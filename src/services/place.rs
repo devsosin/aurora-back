@@ -199,7 +199,7 @@ pub async fn get_place_mentions(
         )));
     }
 
-    let page_size = page_size.min(MAX_PAGE_SIZE).max(1);
+    let page_size = page_size.clamp(1, MAX_PAGE_SIZE);
     let offset = page.max(0) * page_size;
 
     let rows = sqlx::query_as::<_, PlaceMentionRow>(

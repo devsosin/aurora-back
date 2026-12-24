@@ -1,0 +1,82 @@
+# Started by a person only: a deploy also migrates the production database.
+# Moves the :production tag to the chosen image, then replaces the service on the server.
+# Going back is the same run with an older commit SHA. Settings and server setup: DEPLOY.md
+name: Deploy
+run-name: Deploy ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA on main whose image to run (an older one to go back)
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: deploy
+
+env:
+  IMAGE: ghcr.io/devsosin/aurora-back
+  SHA: ${{ inputs.sha }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Check the SHA
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Enter the full 40-character commit SHA"; exit 1; }
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # Fails if there is no image for this commit.
+      - name: Move the production tag
+        run: docker buildx imagetools create -t "$IMAGE:production" "$IMAGE:$SHA"
+
+      - name: Replace the service on the server
+        if: vars.DEPLOY_OVER_SSH == 'true'
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT || '22' }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+          DEPLOY_COMPOSE_FILE: ${{ secrets.DEPLOY_COMPOSE_FILE }}
+          DEPLOY_SERVICE: ${{ vars.DEPLOY_SERVICE }}
+          DEPLOY_DOCKER_SUDO: ${{ vars.DEPLOY_DOCKER_SUDO || 'false' }}
+        run: |
+          for name in DEPLOY_SSH_{HOST,USER,KEY,KNOWN_HOSTS} DEPLOY_COMPOSE_FILE DEPLOY_SERVICE; do
+            [ -n "${!name}" ] || { echo "::error::$name is not set, see DEPLOY.md"; exit 1; }
+          done
+          install -m 700 -d ~/.ssh
+          (umask 077; printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy)
+          printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # ssh joins its arguments into one string, so quote them for the remote shell.
+          args=$(printf '%q ' "$DEPLOY_COMPOSE_FILE" "$DEPLOY_SERVICE" "$SHA" "$DEPLOY_DOCKER_SUDO")
+          # shellcheck disable=SC2029
+          ssh -i ~/.ssh/deploy -p "$DEPLOY_SSH_PORT" -o BatchMode=yes "$DEPLOY_SSH_USER@$DEPLOY_SSH_HOST" \
+            "bash -s -- $args" < scripts/deploy-on-server.sh
+
+      - name: Check the public API
+        if: vars.DEPLOY_OVER_SSH == 'true'
+        run: |
+          curl -fsS --retry 10 --retry-delay 3 --retry-all-errors -o /dev/null \
+            -H 'Content-Type: application/json' -d '{"pageSize":1}' \
+            https://aurora.sosin.biz/v1/articles/search
+
+      - name: Next step on the server
+        if: vars.DEPLOY_OVER_SSH != 'true'
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<END
+          \`$IMAGE:production\` is now \`$SHA\`. **The server has not changed yet.** Run on the server:
+
+              docker compose -f <compose file> pull <service>
+              docker compose -f <compose file> up -d --no-deps <service>
+          END

@@ -25,7 +25,10 @@ async fn main() -> anyhow::Result<()> {
         .connect(&config.database_url)
         .await?;
 
-    sqlx::migrate!("./migrations").run(&db).await?;
+    // An older image must still start after a newer one has migrated the database.
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.set_ignore_missing(true);
+    migrator.run(&db).await?;
 
     let state = AppState { db, config };
     let app = routes::create_router(state);

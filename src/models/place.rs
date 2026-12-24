@@ -27,7 +27,8 @@ pub struct PlaceWithCoords {
 pub struct MentionedPlace {
     pub id: i64,
     pub article_id: i64,
-    pub place_id: i32,
+    /// None when a wrong link was removed
+    pub place_id: Option<i32>,
     pub sequence: Option<i32>,
     pub review_context: Option<String>,
 }

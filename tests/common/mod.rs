@@ -41,6 +41,18 @@ pub async fn post_json(app: Router, uri: &str, body: Value) -> (StatusCode, Valu
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
+    send_json(app, request).await
+}
+
+pub async fn get_json(app: Router, uri: &str, token: Option<&str>) -> (StatusCode, Value) {
+    let mut request = Request::get(uri);
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    send_json(app, request.body(Body::empty()).unwrap()).await
+}
+
+async fn send_json(app: Router, request: Request<Body>) -> (StatusCode, Value) {
     let response = send(app, request).await;
     let status = response.status();
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();

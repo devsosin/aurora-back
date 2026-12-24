@@ -27,8 +27,15 @@ NAVER_CLIENT_ID=
 NAVER_CLIENT_SECRET=
 
 OAUTH_REDIRECT_BASE=http://localhost:3001
-FRONTEND_REDIRECT_URL=https://aurora.com/oauth/callback
+FRONTEND_REDIRECT_URL=https://aurora.sosin.biz/auth/callback
 ```
+## Social login
+
+- `FRONTEND_REDIRECT_URL`: default frontend callback address. `https://aurora.sosin.biz/auth/callback` if unset.
+- `ALLOWED_REDIRECT_URLS`: more allowed callback addresses, comma-separated. Use it for local development.
+- `redirect_uri` is accepted only if it equals one of these strings or `https://aurora.sosin.biz/auth/callback` exactly. Otherwise the start request returns 400.
+- `OAUTH_REDIRECT_BASE`: public base URL of this server. The login must be started on the same host, because a cookie set at the start is checked in the callback.
+
 ## Development
 
 The Rust version is pinned in `rust-toolchain.toml` (sqlx 0.7.4 does not compile on newer ones).

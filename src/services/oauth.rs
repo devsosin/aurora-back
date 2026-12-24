@@ -17,23 +17,19 @@ struct TokenResponse {
     access_token: String,
 }
 
-struct OAuthUser {
-    provider_id: String,
-    email: Option<String>,
-    nickname: String,
-    profile_image_url: Option<String>,
+pub struct OAuthUser {
+    pub provider_id: String,
+    /// Only set when the provider does not report the address as unverified
+    pub email: Option<String>,
+    pub nickname: String,
+    pub profile_image_url: Option<String>,
 }
 
 // ── Auth URL builder ──────────────────────────────────────────────────────────
 
 /// Builds the provider's authorization URL.
-/// `frontend_redirect_uri` is stored in the OAuth `state` param so the callback
-/// knows where to send the user after issuing a JWT.
-pub fn get_auth_url(
-    provider: &str,
-    frontend_redirect_uri: &str,
-    config: &AppConfig,
-) -> AppResult<String> {
+/// The provider returns `state` unchanged to the callback.
+pub fn get_auth_url(provider: &str, state: &str, config: &AppConfig) -> AppResult<String> {
     // The OAuth redirect_uri always points to our backend callback endpoint.
     let backend_callback = callback_uri(provider, config);
 
@@ -47,7 +43,7 @@ pub fn get_auth_url(
                 .append_pair("redirect_uri", &backend_callback)
                 .append_pair("response_type", "code")
                 .append_pair("scope", "email profile")
-                .append_pair("state", frontend_redirect_uri);
+                .append_pair("state", state);
             url.to_string()
         }
         "kakao" => {
@@ -57,7 +53,7 @@ pub fn get_auth_url(
                 .append_pair("client_id", client_id)
                 .append_pair("redirect_uri", &backend_callback)
                 .append_pair("response_type", "code")
-                .append_pair("state", frontend_redirect_uri);
+                .append_pair("state", state);
             url.to_string()
         }
         "naver" => {
@@ -67,7 +63,7 @@ pub fn get_auth_url(
                 .append_pair("client_id", client_id)
                 .append_pair("redirect_uri", &backend_callback)
                 .append_pair("response_type", "code")
-                .append_pair("state", frontend_redirect_uri);
+                .append_pair("state", state);
             url.to_string()
         }
         _ => {
@@ -180,8 +176,60 @@ pub async fn handle_callback(
 struct GoogleUserInfo {
     id: String,
     email: Option<String>,
+    #[serde(default)]
+    verified_email: bool,
     name: Option<String>,
     picture: Option<String>,
+}
+
+impl From<GoogleUserInfo> for OAuthUser {
+    fn from(info: GoogleUserInfo) -> Self {
+        OAuthUser {
+            provider_id: info.id,
+            email: info.email.filter(|_| info.verified_email),
+            nickname: info.name.unwrap_or_else(|| "Google 사용자".to_string()),
+            profile_image_url: info.picture,
+        }
+    }
+}
+
+impl From<KakaoUserInfo> for OAuthUser {
+    fn from(info: KakaoUserInfo) -> Self {
+        let (email, profile) = match info.kakao_account {
+            Some(a) => (
+                a.email.filter(|_| a.is_email_valid && a.is_email_verified),
+                a.profile,
+            ),
+            None => (None, None),
+        };
+        let (nickname, profile_image_url) = match profile {
+            Some(p) => (p.nickname, p.profile_image_url),
+            None => (None, None),
+        };
+
+        OAuthUser {
+            provider_id: info.id.to_string(),
+            email,
+            nickname: nickname.unwrap_or_else(|| "Kakao 사용자".to_string()),
+            profile_image_url,
+        }
+    }
+}
+
+/// Naver does not report whether the address is verified. The real name is never used.
+impl From<NaverUserInfo> for OAuthUser {
+    fn from(info: NaverUserInfo) -> Self {
+        let info = info.response;
+        OAuthUser {
+            provider_id: info.id,
+            email: info.email,
+            nickname: info
+                .nickname
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| format!("여행자_{:08x}", rand::random::<u32>())),
+            profile_image_url: info.profile_image,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -193,6 +241,10 @@ struct KakaoUserInfo {
 #[derive(Deserialize)]
 struct KakaoAccount {
     email: Option<String>,
+    #[serde(default)]
+    is_email_valid: bool,
+    #[serde(default)]
+    is_email_verified: bool,
     profile: Option<KakaoProfile>,
 }
 
@@ -211,7 +263,6 @@ struct NaverUserInfo {
 struct NaverUserResponse {
     id: String,
     email: Option<String>,
-    name: Option<String>,
     nickname: Option<String>,
     profile_image: Option<String>,
 }
@@ -227,12 +278,7 @@ async fn fetch_google_user(client: &Client, access_token: &str) -> AppResult<OAu
         .await
         .context("Google 사용자 정보 파싱 실패")?;
 
-    Ok(OAuthUser {
-        provider_id: info.id,
-        email: info.email,
-        nickname: info.name.unwrap_or_else(|| "Google 사용자".to_string()),
-        profile_image_url: info.picture,
-    })
+    Ok(info.into())
 }
 
 async fn fetch_kakao_user(client: &Client, access_token: &str) -> AppResult<OAuthUser> {
@@ -246,17 +292,7 @@ async fn fetch_kakao_user(client: &Client, access_token: &str) -> AppResult<OAut
         .await
         .context("Kakao 사용자 정보 파싱 실패")?;
 
-    let account = info.kakao_account.as_ref();
-    let profile = account.and_then(|a| a.profile.as_ref());
-
-    Ok(OAuthUser {
-        provider_id: info.id.to_string(),
-        email: account.and_then(|a| a.email.clone()),
-        nickname: profile
-            .and_then(|p| p.nickname.clone())
-            .unwrap_or_else(|| "Kakao 사용자".to_string()),
-        profile_image_url: profile.and_then(|p| p.profile_image_url.clone()),
-    })
+    Ok(info.into())
 }
 
 async fn fetch_naver_user(client: &Client, access_token: &str) -> AppResult<OAuthUser> {
@@ -270,21 +306,12 @@ async fn fetch_naver_user(client: &Client, access_token: &str) -> AppResult<OAut
         .await
         .context("Naver 사용자 정보 파싱 실패")?;
 
-    Ok(OAuthUser {
-        provider_id: info.response.id,
-        email: info.response.email,
-        nickname: info.response.name.unwrap_or_else(|| {
-            info.response
-                .nickname
-                .unwrap_or_else(|| "Naver 사용자".to_string())
-        }),
-        profile_image_url: info.response.profile_image,
-    })
+    Ok(info.into())
 }
 
 // ── DB: find or create user ───────────────────────────────────────────────────
 
-async fn find_or_create_user(
+pub async fn find_or_create_user(
     provider: &str,
     user: OAuthUser,
     config: &AppConfig,
@@ -306,17 +333,25 @@ async fn find_or_create_user(
         return Ok(make_response(token, id, email, nickname, profile_image_url));
     }
 
-    // 2. If email provided, check if local account exists → link it
+    // 2. Same email: never attach to a password account, since signup does not verify emails
     if let Some(ref email) = user.email {
-        let by_email = sqlx::query_as::<_, (i64, Option<String>, String, Option<String>)>(
-            "SELECT id, email, nickname, profile_image_url FROM tb_user WHERE email = $1",
+        let by_email = sqlx::query_as::<_, (i64, Option<String>, String, Option<String>, bool)>(
+            "SELECT id, email, nickname, profile_image_url, password_hash IS NOT NULL \
+             FROM tb_user WHERE email = $1",
         )
         .bind(email)
         .fetch_optional(db)
         .await
         .context("이메일로 사용자 조회 실패")?;
 
-        if let Some((id, db_email, nickname, profile_image_url)) = by_email {
+        if let Some((id, db_email, nickname, profile_image_url, has_password)) = by_email {
+            if has_password {
+                return Err(AppError::Unauthorized(
+                    "이미 이메일과 비밀번호로 가입된 계정입니다. 이메일 로그인을 이용해주세요."
+                        .to_string(),
+                ));
+            }
+
             // Link this OAuth provider to the existing account
             sqlx::query("UPDATE tb_user SET oauth_provider = $1, oauth_id = $2 WHERE id = $3")
                 .bind(provider)
@@ -407,5 +442,66 @@ fn make_response(
             nickname,
             profile_image_url,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn google(value: serde_json::Value) -> OAuthUser {
+        serde_json::from_value::<GoogleUserInfo>(value)
+            .unwrap()
+            .into()
+    }
+
+    fn kakao(valid: bool, verified: bool) -> OAuthUser {
+        serde_json::from_value::<KakaoUserInfo>(json!({
+            "id": 1,
+            "kakao_account": {
+                "email": "a@example.com",
+                "is_email_valid": valid,
+                "is_email_verified": verified,
+            },
+        }))
+        .unwrap()
+        .into()
+    }
+
+    fn naver(value: serde_json::Value) -> OAuthUser {
+        serde_json::from_value::<NaverUserInfo>(json!({ "response": value }))
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn google_email_requires_verification() {
+        let verified =
+            google(json!({ "id": "1", "email": "a@example.com", "verified_email": true }));
+        let unverified =
+            google(json!({ "id": "1", "email": "a@example.com", "verified_email": false }));
+        let unknown = google(json!({ "id": "1", "email": "a@example.com" }));
+
+        assert_eq!(verified.email.as_deref(), Some("a@example.com"));
+        assert_eq!(unverified.email, None);
+        assert_eq!(unknown.email, None);
+    }
+
+    #[test]
+    fn kakao_email_requires_valid_and_verified() {
+        assert_eq!(kakao(true, true).email.as_deref(), Some("a@example.com"));
+        assert_eq!(kakao(false, true).email, None);
+        assert_eq!(kakao(true, false).email, None);
+    }
+
+    #[test]
+    fn naver_uses_nickname_and_never_the_real_name() {
+        let named = naver(json!({ "id": "1", "name": "실명", "nickname": "별명" }));
+        let unnamed = naver(json!({ "id": "1", "name": "실명" }));
+
+        assert_eq!(named.nickname, "별명");
+        assert!(unnamed.nickname.starts_with("여행자_"));
     }
 }

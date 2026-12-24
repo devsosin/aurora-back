@@ -1,3 +1,6 @@
+// Each test binary uses its own part of these helpers.
+#![allow(dead_code)]
+
 use axum::{
     body::{to_bytes, Body},
     http::{header, Request, Response, StatusCode},
@@ -15,6 +18,7 @@ pub fn test_config() -> AppConfig {
         jwt_expiry_hours: 1,
         oauth_redirect_base: "http://localhost:3001".to_string(),
         frontend_redirect_url: "http://localhost:3000/oauth/callback".to_string(),
+        allowed_redirect_urls: Vec::new(),
         google_client_id: None,
         google_client_secret: None,
         kakao_client_id: None,

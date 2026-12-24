@@ -184,6 +184,38 @@ struct GoogleUserInfo {
     picture: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct KakaoUserInfo {
+    id: i64,
+    kakao_account: Option<KakaoAccount>,
+}
+
+#[derive(Deserialize)]
+struct KakaoAccount {
+    email: Option<String>,
+    profile: Option<KakaoProfile>,
+}
+
+#[derive(Deserialize)]
+struct KakaoProfile {
+    nickname: Option<String>,
+    profile_image_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NaverUserInfo {
+    response: NaverUserResponse,
+}
+
+#[derive(Deserialize)]
+struct NaverUserResponse {
+    id: String,
+    email: Option<String>,
+    name: Option<String>,
+    nickname: Option<String>,
+    profile_image: Option<String>,
+}
+
 async fn fetch_google_user(client: &Client, access_token: &str) -> AppResult<OAuthUser> {
     let info: GoogleUserInfo = client
         .get("https://www.googleapis.com/oauth2/v2/userinfo")
@@ -201,22 +233,6 @@ async fn fetch_google_user(client: &Client, access_token: &str) -> AppResult<OAu
         nickname: info.name.unwrap_or_else(|| "Google 사용자".to_string()),
         profile_image_url: info.picture,
     })
-}
-
-#[derive(Deserialize)]
-struct KakaoUserInfo {
-    id: i64,
-    kakao_account: Option<KakaoAccount>,
-}
-#[derive(Deserialize)]
-struct KakaoAccount {
-    email: Option<String>,
-    profile: Option<KakaoProfile>,
-}
-#[derive(Deserialize)]
-struct KakaoProfile {
-    nickname: Option<String>,
-    profile_image_url: Option<String>,
 }
 
 async fn fetch_kakao_user(client: &Client, access_token: &str) -> AppResult<OAuthUser> {
@@ -241,19 +257,6 @@ async fn fetch_kakao_user(client: &Client, access_token: &str) -> AppResult<OAut
             .unwrap_or_else(|| "Kakao 사용자".to_string()),
         profile_image_url: profile.and_then(|p| p.profile_image_url.clone()),
     })
-}
-
-#[derive(Deserialize)]
-struct NaverUserInfo {
-    response: NaverUserResponse,
-}
-#[derive(Deserialize)]
-struct NaverUserResponse {
-    id: String,
-    email: Option<String>,
-    name: Option<String>,
-    nickname: Option<String>,
-    profile_image: Option<String>,
 }
 
 async fn fetch_naver_user(client: &Client, access_token: &str) -> AppResult<OAuthUser> {

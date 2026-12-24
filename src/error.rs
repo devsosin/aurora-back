@@ -6,6 +6,8 @@ use axum::{
 use serde_json::json;
 use thiserror::Error;
 
+pub type AppResult<T> = Result<T, AppError>;
+
 #[derive(Debug, Error)]
 pub enum AppError {
     #[error("{0}")]
@@ -73,5 +75,3 @@ impl IntoResponse for AppError {
             .into_response()
     }
 }
-
-pub type AppResult<T> = Result<T, AppError>;

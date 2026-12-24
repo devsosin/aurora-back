@@ -13,6 +13,11 @@ use crate::{
     services, AppState,
 };
 
+#[derive(Deserialize)]
+pub struct OAuthUrlQuery {
+    pub redirect_uri: String,
+}
+
 pub async fn signup(
     State(state): State<AppState>,
     Json(payload): Json<SignupRequest>,
@@ -41,11 +46,6 @@ pub async fn login(
 
     let response = services::auth::login(&state.db, &state.config, payload).await?;
     Ok(Json(response))
-}
-
-#[derive(Deserialize)]
-pub struct OAuthUrlQuery {
-    pub redirect_uri: String,
 }
 
 /// Redirects the browser to the provider's OAuth authorization page.

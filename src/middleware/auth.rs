@@ -16,10 +16,6 @@ pub struct AuthUser {
     pub user_id: i64,
 }
 
-/// Optional auth extractor — returns None if no/invalid token (no error).
-/// Use in handler signatures: `auth_user: OptionalAuthUser`
-pub struct OptionalAuthUser(pub Option<AuthUser>);
-
 #[async_trait]
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = AppError;
@@ -56,6 +52,10 @@ impl FromRequestParts<AppState> for AuthUser {
         Ok(AuthUser { user_id })
     }
 }
+
+/// Optional auth extractor — returns None if no/invalid token (no error).
+/// Use in handler signatures: `auth_user: OptionalAuthUser`
+pub struct OptionalAuthUser(pub Option<AuthUser>);
 
 #[async_trait]
 impl FromRequestParts<AppState> for OptionalAuthUser {

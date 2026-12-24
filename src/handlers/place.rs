@@ -7,8 +7,7 @@ use crate::{
     dto::place::{MapPlacesRequest, PaginationQuery, PlaceMentionResponse, PlacePinResponse},
     error::AppResult,
     middleware::auth::OptionalAuthUser,
-    services,
-    AppState,
+    services, AppState,
 };
 
 pub async fn get_map_places(
@@ -29,7 +28,6 @@ pub async fn get_place_mentions(
     let page = pagination.page.unwrap_or(0);
     let page_size = pagination.page_size.unwrap_or(10);
 
-    let mentions =
-        services::place::get_place_mentions(&state.db, id, page, page_size).await?;
+    let mentions = services::place::get_place_mentions(&state.db, id, page, page_size).await?;
     Ok(Json(mentions))
 }

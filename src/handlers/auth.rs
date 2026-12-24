@@ -10,8 +10,7 @@ use validator::Validate;
 use crate::{
     dto::auth::{AuthResponse, LoginRequest, OAuthCallbackQuery, SignupRequest},
     error::{AppError, AppResult},
-    services,
-    AppState,
+    services, AppState,
 };
 
 pub async fn signup(
@@ -56,8 +55,7 @@ pub async fn oauth_url(
     Path(provider): Path<String>,
     Query(params): Query<OAuthUrlQuery>,
 ) -> AppResult<Redirect> {
-    let auth_url =
-        services::oauth::get_auth_url(&provider, &params.redirect_uri, &state.config)?;
+    let auth_url = services::oauth::get_auth_url(&provider, &params.redirect_uri, &state.config)?;
     Ok(Redirect::temporary(&auth_url))
 }
 

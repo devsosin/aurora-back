@@ -186,12 +186,11 @@ pub async fn get_place_mentions(
     page_size: i64,
 ) -> AppResult<Vec<PlaceMentionResponse>> {
     // Verify place exists
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tb_place WHERE id = $1)")
-            .bind(place_id)
-            .fetch_one(db)
-            .await
-            .context("장소 존재 여부 확인 중 오류")?;
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tb_place WHERE id = $1)")
+        .bind(place_id)
+        .fetch_one(db)
+        .await
+        .context("장소 존재 여부 확인 중 오류")?;
 
     if !exists {
         return Err(AppError::NotFound(format!(

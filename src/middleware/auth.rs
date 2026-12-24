@@ -1,8 +1,4 @@
-use axum::{
-    async_trait,
-    extract::FromRequestParts,
-    http::request::Parts,
-};
+use axum::{async_trait, extract::FromRequestParts, http::request::Parts};
 use jsonwebtoken::{decode, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 
@@ -36,15 +32,13 @@ impl FromRequestParts<AppState> for AuthUser {
             .headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                AppError::Unauthorized("인증 토큰이 필요합니다.".to_string())
-            })?;
+            .ok_or_else(|| AppError::Unauthorized("인증 토큰이 필요합니다.".to_string()))?;
 
-        let token = auth_header
-            .strip_prefix("Bearer ")
-            .ok_or_else(|| {
-                AppError::Unauthorized("잘못된 토큰 형식입니다. Bearer <token> 형식으로 전송해주세요.".to_string())
-            })?;
+        let token = auth_header.strip_prefix("Bearer ").ok_or_else(|| {
+            AppError::Unauthorized(
+                "잘못된 토큰 형식입니다. Bearer <token> 형식으로 전송해주세요.".to_string(),
+            )
+        })?;
 
         let token_data = decode::<Claims>(
             token,

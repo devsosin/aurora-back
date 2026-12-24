@@ -12,8 +12,7 @@ use crate::{
     },
     error::{AppError, AppResult},
     middleware::auth::AuthUser,
-    services,
-    AppState,
+    services, AppState,
 };
 
 pub async fn get_folders(
@@ -33,8 +32,7 @@ pub async fn create_folder(
         .validate()
         .map_err(|e| AppError::Validation(e.to_string()))?;
 
-    let folder =
-        services::bookmark::create_folder(&state.db, auth_user.user_id, payload).await?;
+    let folder = services::bookmark::create_folder(&state.db, auth_user.user_id, payload).await?;
     Ok((StatusCode::CREATED, Json(folder)))
 }
 
@@ -49,8 +47,7 @@ pub async fn update_folder(
         .map_err(|e| AppError::Validation(e.to_string()))?;
 
     let folder =
-        services::bookmark::update_folder(&state.db, auth_user.user_id, folder_id, payload)
-            .await?;
+        services::bookmark::update_folder(&state.db, auth_user.user_id, folder_id, payload).await?;
     Ok(Json(folder))
 }
 

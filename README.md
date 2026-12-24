@@ -27,7 +27,7 @@ NAVER_CLIENT_ID=
 NAVER_CLIENT_SECRET=
 
 OAUTH_REDIRECT_BASE=http://localhost:3001
-FRONTEND_REDIRECT_URL=https://aurora.com/oauth/callback
+FRONTEND_REDIRECT_URL=https://aurora.sosin.biz/auth/callback
 ```
 ## Social login
 

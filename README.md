@@ -29,3 +29,17 @@ NAVER_CLIENT_SECRET=
 OAUTH_REDIRECT_BASE=http://localhost:3001
 FRONTEND_REDIRECT_URL=https://aurora.com/oauth/callback
 ```
+## Development
+
+The Rust version is pinned in `rust-toolchain.toml` (sqlx 0.7.4 does not compile on newer ones).
+
+Tests need a PostGIS database. Each test creates its own database and applies `migrations/`, so the user needs the `CREATEDB` privilege. Never point it at a real database.
+
+```bash
+docker run -d --name aurora-test-db -e POSTGRES_PASSWORD=postgres -p 5433:5432 postgis/postgis:16-3.4
+export DATABASE_URL=postgres://postgres:postgres@localhost:5433/postgres
+
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```

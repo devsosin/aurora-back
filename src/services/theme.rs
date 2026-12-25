@@ -38,6 +38,15 @@ const ONLY_ARTICLE_SCORE: i16 = 1;
 /// The themes that no category stands for: only articles can tell.
 const THEMES_WITHOUT_CATEGORY: [&str; 3] = ["자연/풍경", "야경/도시", "문화/역사"];
 
+#[derive(Debug, FromRow)]
+struct ArticleThemeRow {
+    place_id: i32,
+    theme: String,
+    /// Articles of the place with this theme, of all its articles
+    themed: i64,
+    articles: i64,
+}
+
 fn of_category(category: &str) -> Option<&'static str> {
     match category {
         "식당" => Some("식도락"),
@@ -65,15 +74,6 @@ pub fn parse(names: Option<&str>) -> AppResult<Vec<String>> {
         }
     }
     Ok(themes)
-}
-
-#[derive(Debug, FromRow)]
-struct ArticleThemeRow {
-    place_id: i32,
-    theme: String,
-    /// Articles of the place with this theme, of all its articles
-    themed: i64,
-    articles: i64,
 }
 
 /// Every theme with a score, the highest first, for kept places given with their category.

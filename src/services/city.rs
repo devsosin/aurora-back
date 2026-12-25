@@ -133,11 +133,6 @@ const COMPANION_KNOWN_SQL: &str = "(a.companion IS NOT NULL AND a.companion !~ '
 
 // ── Views ─────────────────────────────────────────────────────────────────────
 
-struct Companion {
-    key: &'static str,
-    label: &'static str,
-}
-
 const COMPANIONS: [Companion; 5] = [
     Companion {
         key: "parents",
@@ -160,6 +155,11 @@ const COMPANIONS: [Companion; 5] = [
         label: "혼자",
     },
 ];
+
+struct Companion {
+    key: &'static str,
+    label: &'static str,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum View {
@@ -476,6 +476,40 @@ fn status(view: View, places: &[&PlaceRow]) -> ViewStatus {
 
 // ── Endpoints ─────────────────────────────────────────────────────────────────
 
+#[derive(Debug, FromRow)]
+struct ReasonRow {
+    place_id: i32,
+    text: String,
+    article_id: i64,
+    source_url: String,
+    companions: Vec<String>,
+}
+
+#[derive(Debug, FromRow)]
+struct RouteRow {
+    id: i64,
+    title: String,
+    link: String,
+    thumbnail: Option<String>,
+    companions: Vec<String>,
+    duration: Option<String>,
+    themes: Vec<String>,
+}
+
+#[derive(Debug, FromRow)]
+struct StopRow {
+    article_id: i64,
+    sequence: Option<i32>,
+    review_context: Option<String>,
+    /// The linked place. It differs from `place_id` when that place was merged.
+    stored_place_id: Option<i32>,
+    place_id: Option<i32>,
+    name: Option<String>,
+    category: Option<String>,
+    lat: Option<f64>,
+    lng: Option<f64>,
+}
+
 /// Cities whose `top` view is open, the most authors first.
 pub async fn list_cities(db: &PgPool) -> AppResult<Vec<CityOverviewItem>> {
     let rows = place_rows(db, None).await?;
@@ -589,15 +623,6 @@ pub async fn get_city_picks(
     })
 }
 
-#[derive(Debug, FromRow)]
-struct ReasonRow {
-    place_id: i32,
-    text: String,
-    article_id: i64,
-    source_url: String,
-    companions: Vec<String>,
-}
-
 /// One line per place: of an article with that companion if there is one, then of the best
 /// article. `companions` tells which it is. A line that advises against the place comes last.
 async fn reasons(
@@ -670,31 +695,6 @@ pub async fn place_in_city(
         author_count: p.authors,
         companions: p.companions(),
     }))
-}
-
-#[derive(Debug, FromRow)]
-struct RouteRow {
-    id: i64,
-    title: String,
-    link: String,
-    thumbnail: Option<String>,
-    companions: Vec<String>,
-    duration: Option<String>,
-    themes: Vec<String>,
-}
-
-#[derive(Debug, FromRow)]
-struct StopRow {
-    article_id: i64,
-    sequence: Option<i32>,
-    review_context: Option<String>,
-    /// The linked place. It differs from `place_id` when that place was merged.
-    stored_place_id: Option<i32>,
-    place_id: Option<i32>,
-    name: Option<String>,
-    category: Option<String>,
-    lat: Option<f64>,
-    lng: Option<f64>,
 }
 
 /// Course articles about this city only, the best first, each with its places in order.

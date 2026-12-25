@@ -5,8 +5,8 @@ use axum::{
 
 use crate::{
     dto::place::{
-        MapPlacesRequest, PaginationQuery, PlaceMentionResponse, PlacePinResponse, PlaceSearchItem,
-        SearchPlacesQuery,
+        MapPlacesRequest, PaginationQuery, PlaceDetailResponse, PlaceMentionResponse,
+        PlacePinResponse, PlaceSearchItem, SearchPlacesQuery,
     },
     error::AppResult,
     middleware::auth::OptionalAuthUser,
@@ -21,6 +21,14 @@ pub async fn get_map_places(
     let user_id = auth.map(|u| u.user_id);
     let places = services::place::get_map_places(&state.db, payload, user_id).await?;
     Ok(Json(places))
+}
+
+pub async fn get_place(
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+) -> AppResult<Json<PlaceDetailResponse>> {
+    let place = services::place::get_place(&state.db, id).await?;
+    Ok(Json(place))
 }
 
 pub async fn get_place_mentions(

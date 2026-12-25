@@ -1,9 +1,21 @@
+use std::collections::HashSet;
+
 use anyhow::Context;
 use sqlx::{FromRow, PgPool};
 
 use crate::{
-    dto::place::{MapPlacesRequest, PlaceMentionResponse, PlacePinResponse, PlaceSearchItem},
+    dto::{
+        city::PlaceReason,
+        place::{
+            MapPlacesRequest, PlaceArticle, PlaceDetailResponse, PlaceMentionResponse,
+            PlacePinResponse, PlaceSearchItem,
+        },
+    },
     error::{AppError, AppResult},
+    services::{
+        city::{self, AUTHOR_SQL, COMPANIONS_SQL},
+        theme,
+    },
 };
 
 const MAX_PAGE_SIZE: i64 = 50;
@@ -46,6 +58,17 @@ struct PlaceMentionRow {
     quality_score: Option<f32>,
     review_context: Option<String>,
     sequence: Option<i32>,
+}
+
+#[derive(Debug, FromRow)]
+struct PlaceArticleRow {
+    id: i64,
+    title: String,
+    source_url: String,
+    thumbnail: Option<String>,
+    author: String,
+    companions: Vec<String>,
+    review_context: Option<String>,
 }
 
 pub async fn get_map_places(
@@ -250,6 +273,102 @@ pub async fn get_place_mentions(
         .collect())
 }
 
+pub async fn get_place(db: &PgPool, place_id: i32) -> AppResult<PlaceDetailResponse> {
+    let ids = with_merged(db, &[place_id]).await?;
+    let place: PlacePinRow = sqlx::query_as(
+        "SELECT p.id, p.name, p.category, ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng
+         FROM tb_place p
+         LEFT JOIN tb_place_redirect r ON r.old_place_id = $1
+         WHERE p.id = COALESCE(r.new_place_id, $1)",
+    )
+    .bind(place_id)
+    .fetch_optional(db)
+    .await
+    .context("장소 조회 중 오류가 발생했습니다.")?
+    .ok_or_else(|| AppError::NotFound(format!("장소 {place_id}를 찾을 수 없습니다.")))?;
+
+    let aliases: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM (
+             SELECT DISTINCT ON (place_name_norm(name)) name, is_alias FROM (
+                 SELECT name, FALSE AS is_alias FROM tb_place WHERE id = ANY($1)
+                 UNION ALL
+                 SELECT name, TRUE FROM tb_place_alias WHERE place_id = ANY($1)
+             ) AS named
+             WHERE place_name_norm(name) <> place_name_norm($2)
+             ORDER BY place_name_norm(name), is_alias, name
+         ) AS other ORDER BY is_alias, name",
+    )
+    .bind(&ids)
+    .bind(&place.name)
+    .fetch_all(db)
+    .await
+    .context("장소 별칭 조회 중 오류가 발생했습니다.")?;
+
+    let rows: Vec<PlaceArticleRow> = sqlx::query_as(&format!(
+        "SELECT a.id, a.title, a.link AS source_url, a.thumbnail, {AUTHOR_SQL} AS author,
+             {COMPANIONS_SQL} AS companions, btrim(mp.review_context) AS review_context
+         FROM tb_mentioned_place mp
+         JOIN tb_article_metadata a ON a.id = mp.article_id
+         WHERE mp.place_id = ANY($1)
+         ORDER BY a.quality DESC NULLS LAST, a.id, mp.sequence ASC NULLS LAST, mp.id"
+    ))
+    .bind(&ids)
+    .fetch_all(db)
+    .await
+    .context("장소의 아티클 조회 중 오류가 발생했습니다.")?;
+
+    let themes = theme::of_places(db, &[(place.id, &place.category)])
+        .await?
+        .remove(&place.id)
+        .unwrap_or_default();
+    let in_city = city::place_in_city(db, place.id, &ids).await?;
+
+    let authors: HashSet<&str> = rows.iter().map(|r| r.author.as_str()).collect();
+    let author_count = authors.len() as i64;
+    let mut reasons: Vec<PlaceReason> = Vec::new();
+    let mut articles: Vec<PlaceArticle> = Vec::new();
+    for row in rows {
+        // The rows of an article follow each other.
+        if let Some(text) = row.review_context.filter(|text| !text.is_empty()) {
+            let same = |r: &PlaceReason| r.article_id == row.id && r.text == text;
+            if !reasons.iter().rev().any(same) {
+                reasons.push(PlaceReason {
+                    text,
+                    article_id: row.id,
+                    source_url: row.source_url.clone(),
+                    companions: row.companions.clone(),
+                });
+            }
+        }
+        if articles.last().is_none_or(|article| article.id != row.id) {
+            articles.push(PlaceArticle {
+                id: row.id,
+                title: row.title,
+                source_url: row.source_url,
+                thumbnail: row.thumbnail,
+                companions: row.companions,
+            });
+        }
+    }
+
+    Ok(PlaceDetailResponse {
+        id: place.id,
+        name: place.name,
+        aliases,
+        category: place.category,
+        lat: place.lat,
+        lng: place.lng,
+        themes: themes
+            .into_iter()
+            .filter(|theme| theme.score >= theme::MIN_SCORE)
+            .collect(),
+        author_count,
+        in_city,
+        reasons,
+        articles,
+    })
+}
+
 /// The places called exactly `name`, now or by an alias, and every place merged with one of them.
 /// Spaces, punctuation and case do not count.
 pub async fn ids_named(db: &PgPool, name: &str) -> AppResult<Vec<i32>> {
@@ -270,7 +389,7 @@ pub async fn ids_named(db: &PgPool, name: &str) -> AppResult<Vec<i32>> {
 }
 
 /// The IDs that show as the same places as these: the kept places and all merged into them.
-async fn with_merged(db: &PgPool, ids: &[i32]) -> AppResult<Vec<i32>> {
+pub(crate) async fn with_merged(db: &PgPool, ids: &[i32]) -> AppResult<Vec<i32>> {
     sqlx::query_scalar(
         "WITH kept AS (
              SELECT COALESCE(r.new_place_id, i.id) AS id

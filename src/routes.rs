@@ -26,9 +26,20 @@ pub fn create_router(state: AppState) -> Router {
             "/v1/articles/:id/route",
             get(handlers::article::get_article_route),
         )
+        // Cities
+        .route("/v1/cities", get(handlers::city::list_cities))
+        .route(
+            "/v1/cities/:city/picks",
+            get(handlers::city::get_city_picks),
+        )
+        .route(
+            "/v1/cities/:city/routes",
+            get(handlers::city::get_city_routes),
+        )
         // Map & Places
         .route("/v1/map/places", post(handlers::place::get_map_places))
         .route("/v1/places/search", get(handlers::place::search_places))
+        .route("/v1/places/:id", get(handlers::place::get_place))
         .route(
             "/v1/places/:id/mentions",
             get(handlers::place::get_place_mentions),

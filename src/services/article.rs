@@ -452,7 +452,7 @@ pub async fn get_article_route(db: &PgPool, article_id: i64) -> AppResult<Articl
 /// Whether two rows in a row show one place only because their places were merged. The same place
 /// linked twice is left as it is. `kept` then takes the ID of the row that goes, so the one after
 /// it is compared with its true neighbour.
-fn repeats_merged(next: (i32, i32), kept: (&mut i32, i32)) -> bool {
+pub(crate) fn repeats_merged(next: (i32, i32), kept: (&mut i32, i32)) -> bool {
     let repeats = next.1 == kept.1 && next.0 != *kept.0;
     if repeats {
         *kept.0 = next.0;

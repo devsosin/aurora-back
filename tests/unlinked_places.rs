@@ -11,7 +11,8 @@ use common::{app, get_json, post_json, test_config};
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 const LINK_REPAIR: i64 = 10;
 
-/// Applies the migrations up to and including `version`.
+/// Applies the migrations up to and including `version`. Like the server, it accepts a DB that
+/// already has newer ones.
 async fn migrate_to(db: &PgPool, version: i64) {
     let migrator = Migrator {
         migrations: MIGRATOR
@@ -20,6 +21,7 @@ async fn migrate_to(db: &PgPool, version: i64) {
             .cloned()
             .collect::<Vec<_>>()
             .into(),
+        ignore_missing: true,
         ..Migrator::DEFAULT
     };
     migrator.run(db).await.unwrap();

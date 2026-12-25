@@ -3,7 +3,8 @@ use sqlx::FromRow;
 #[derive(Debug, FromRow)]
 pub struct Place {
     pub id: i32,
-    pub google_place_id: String,
+    /// None when no Google place is known
+    pub google_place_id: Option<String>,
     pub name: String,
     pub category: String,
     pub rating: Option<f32>,

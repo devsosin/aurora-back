@@ -9,12 +9,13 @@ use crate::{
         place::{
             MapPlacesRequest, PlaceArticle, PlaceArticlesResponse, PlaceDetailResponse,
             PlaceMentionResponse, PlacePinResponse, PlaceReasonsResponse, PlaceSearchItem,
+            PlaceTheme,
         },
     },
     error::{AppError, AppResult},
     services::{
         city::{self, AUTHOR_SQL, COMPANIONS_SQL, REASON_ORDER_SQL},
-        theme,
+        theme::{self, LINES_SQL},
     },
 };
 
@@ -344,6 +345,10 @@ pub async fn get_place(
         themes: themes
             .into_iter()
             .filter(|theme| theme.score >= theme::MIN_SCORE)
+            .map(|theme| PlaceTheme {
+                name: theme.name,
+                score: theme.score,
+            })
             .collect(),
         author_count,
         in_city,
@@ -435,18 +440,22 @@ async fn reasons_of(
     companion: Option<&str>,
 ) -> AppResult<Vec<PlaceReason>> {
     let rows: Vec<PlaceReasonRow> = sqlx::query_as(&format!(
-        "SELECT text, article_id, source_url, companions
+        "WITH {LINES_SQL}
+         SELECT text, article_id, source_url, companions
          FROM (
              SELECT mp.id AS mention_id, btrim(mp.review_context) AS text, a.id AS article_id,
-                 a.link AS source_url, a.quality, {COMPANIONS_SQL} AS companions
+                 a.link AS source_url, a.quality, {COMPANIONS_SQL} AS companions,
+                 line.fits, line.rank
              FROM tb_mentioned_place mp
              JOIN tb_article_metadata a ON a.id = mp.article_id
+             LEFT JOIN line ON line.mention_id = mp.id
              WHERE mp.place_id = ANY($1) AND btrim(mp.review_context) <> ''
          ) AS reason
          ORDER BY {REASON_ORDER_SQL}"
     ))
     .bind(ids)
     .bind(companion)
+    .bind(&[] as &[&str])
     .fetch_all(db)
     .await
     .context("장소 이유 조회 중 오류가 발생했습니다.")?;

@@ -10,11 +10,15 @@ use crate::{
     dto::city::{
         CityOverviewItem, CityPicksQuery, CityPicksResponse, CityPlaceItem, CityRouteItem,
         CityRoutesQuery, CityRoutesResponse, ClosedReason, CompanionStat, PlaceReason, RouteStop,
-        StopPlace, ViewStatus,
+        StopPlace, ThemeCount, ViewStatus,
     },
     dto::place::PlaceInCity,
     error::{AppError, AppResult},
-    services::{article::repeats_merged, place, theme},
+    services::{
+        article::repeats_merged,
+        place,
+        theme::{self, Theme, LINES_SQL},
+    },
 };
 
 // ── Thresholds ────────────────────────────────────────────────────────────────
@@ -131,11 +135,13 @@ pub(crate) const COMPANIONS_SQL: &str = "CASE WHEN a.companion LIKE '%추정%' T
 /// Whether the article says who the author went with, also someone without a view: a group.
 const COMPANION_KNOWN_SQL: &str = "(a.companion IS NOT NULL AND a.companion !~ '추정|^(null)?$')";
 
-/// Which line about a place to show first, over the columns `companions`, `text`, `quality` and
-/// `mention_id`: of the companion in `$2` if asked, not one that advises against the place, then of
-/// the best article.
-pub(crate) const REASON_ORDER_SQL: &str = "($2::text IS NOT NULL AND $2 = ANY(companions)) DESC,
-    text ~ '비추천|추천하지', quality DESC NULLS LAST, mention_id";
+/// Which line about a place to show first, over the columns `companions`, `text`, `quality`,
+/// `mention_id` and, from `theme::LINES_SQL`, `fits` and `rank`: about an asked theme, of the
+/// companion in `$2` if asked, not one that advises against the place, one that says more than when
+/// the author went, then of the best article.
+pub(crate) const REASON_ORDER_SQL: &str = "COALESCE(fits, FALSE) DESC,
+    ($2::text IS NOT NULL AND $2 = ANY(companions)) DESC,
+    text ~ '비추천|추천하지', rank NULLS LAST, quality DESC NULLS LAST, mention_id";
 
 // ── Views ─────────────────────────────────────────────────────────────────────
 
@@ -374,12 +380,45 @@ async fn place_rows(db: &PgPool, city: Option<&str>) -> AppResult<Vec<PlaceRow>>
 
 // ── Choosing ──────────────────────────────────────────────────────────────────
 
+/// How many of the asked themes a place has, then how many people mention them, summed over the
+/// themes. Places with more go first.
+type Match = (usize, i64);
+
+fn match_of(themes: &[Theme], asked: impl Fn(&str) -> bool, min_score: i16) -> Match {
+    let of_place = themes.iter();
+    let asked = of_place.filter(|theme| theme.score >= min_score && asked(&theme.name));
+    asked.fold((0, 0), |(count, authors), theme| {
+        (count + 1, authors + i64::from(theme.author_count))
+    })
+}
+
+/// How long the chosen list of the view is with each theme alone.
+fn theme_counts(
+    view: View,
+    places: &[&PlaceRow],
+    themes_of: &HashMap<i32, Vec<Theme>>,
+) -> Vec<ThemeCount> {
+    let count = |name: &'static str| {
+        let is_sure = |theme: &Theme| theme.name == name && theme.score >= theme::MIN_SCORE;
+        let of_theme = places
+            .iter()
+            .copied()
+            .filter(|p| themes_of[&p.id].iter().any(is_sure));
+        let of_theme: Vec<_> = of_theme.collect();
+        ThemeCount {
+            name,
+            place_count: choose(view, &of_theme, &HashMap::new()).len(),
+        }
+    };
+    theme::THEMES.map(count).into()
+}
+
 /// The chosen list of a view. `places` are those of one city, the most authors first; `themed`
-/// has the number of asked themes per place and moves places with more of them up.
+/// has what the places have of the asked themes and moves places with more of it up.
 fn choose<'a>(
     view: View,
     places: &[&'a PlaceRow],
-    themed: &HashMap<i32, usize>,
+    themed: &HashMap<i32, Match>,
 ) -> Vec<&'a PlaceRow> {
     let mut passed: Vec<(&PlaceRow, f64)> = places
         .iter()
@@ -397,7 +436,7 @@ fn choose<'a>(
             Some((*p, score))
         })
         .collect();
-    let themes_of = |p: &PlaceRow| themed.get(&p.id).copied().unwrap_or(0);
+    let themes_of = |p: &PlaceRow| themed.get(&p.id).copied().unwrap_or_default();
     let of_view = |p: &PlaceRow| match view {
         View::With(who) => p.with[who],
         _ => p.authors,
@@ -565,31 +604,40 @@ pub async fn get_city_picks(
         return Ok(CityPicksResponse {
             city: city.to_owned(),
             view: status,
+            themes: vec![],
             places: vec![],
             has_more: false,
             total: 0,
         });
     }
 
+    let of: Vec<_> = places.iter().map(|p| (p.id, p.category.as_str())).collect();
+    let mut themes_of = theme::of_active_run(db, &of).await?;
+    let is_computed = !themes_of.is_empty();
+    if is_computed || !themes.is_empty() {
+        themes_of = theme::with_articles(db, &of, themes_of).await?;
+    }
+    let theme_counts = if is_computed {
+        theme_counts(view, &places, &themes_of)
+    } else {
+        vec![]
+    };
+
     // Asked themes that a place surely has, and those that it may have: only for later pages.
     let (mut sure, mut maybe) = (HashMap::new(), HashMap::new());
     if !themes.is_empty() {
-        let of: Vec<_> = places.iter().map(|p| (p.id, p.category.as_str())).collect();
-        for (id, scores) in theme::of_places(db, &of).await? {
-            let count = |min: i16| {
-                let asked = scores.iter().filter(|s| themes.contains(&s.name));
-                asked.filter(|s| s.score >= min).count()
-            };
-            sure.insert(id, count(theme::MIN_SCORE));
-            maybe.insert(id, count(1));
+        let asked = |name: &str| themes.iter().any(|theme| theme == name);
+        for (id, of_place) in &themes_of {
+            sure.insert(*id, match_of(of_place, asked, theme::MIN_SCORE));
+            maybe.insert(*id, match_of(of_place, asked, 1));
         }
-        places.retain(|p| maybe[&p.id] > 0);
+        places.retain(|p| maybe[&p.id].0 > 0);
     }
 
     let sure_places: Vec<_> = places
         .iter()
         .copied()
-        .filter(|p| themes.is_empty() || sure[&p.id] > 0)
+        .filter(|p| themes.is_empty() || sure[&p.id].0 > 0)
         .collect();
     let picks = choose(view, &sure_places, &sure);
     let total = places.len();
@@ -599,18 +647,19 @@ pub async fn get_city_picks(
     } else {
         let ids: HashSet<i32> = picks.iter().map(|p| p.id).collect();
         places.retain(|p| !ids.contains(&p.id));
-        // Stable: places with as many themes stay in the order of their authors.
-        places.sort_by_key(|p| std::cmp::Reverse(maybe.get(&p.id).copied().unwrap_or(0)));
+        // Stable: places with as much of the themes stay in the order of their authors.
+        places.sort_by_key(|p| std::cmp::Reverse(maybe.get(&p.id).copied().unwrap_or_default()));
         let skipped = (page - 1).saturating_mul(page_size);
         places.into_iter().skip(skipped).take(page_size).collect()
     };
     let has_more = chosen.saturating_add(page.saturating_mul(page_size)) < total;
 
     let ids: Vec<i32> = shown.iter().map(|p| p.id).collect();
-    let mut reasons = reasons(db, &ids, view.companion()).await?;
+    let mut reasons = reasons(db, &ids, view.companion(), &themes).await?;
     Ok(CityPicksResponse {
         city: city.to_owned(),
         view: status,
+        themes: theme_counts,
         places: shown
             .into_iter()
             .map(|p| CityPlaceItem {
@@ -629,23 +678,27 @@ pub async fn get_city_picks(
     })
 }
 
-/// One line per place: of an article with that companion if there is one, then of the best
-/// article. `companions` tells which it is. A line that advises against the place comes last.
+/// One line per place, the first by `REASON_ORDER_SQL`: about an asked theme if there is one, of an
+/// article with that companion if there is one. `companions` tells which it is.
 async fn reasons(
     db: &PgPool,
     ids: &[i32],
     companion: Option<&str>,
+    themes: &[String],
 ) -> AppResult<HashMap<i32, PlaceReason>> {
     let rows: Vec<ReasonRow> = sqlx::query_as(&format!(
         r#"
+        WITH {LINES_SQL}
         SELECT DISTINCT ON (place_id) place_id, text, article_id, source_url, companions
         FROM (
             SELECT COALESCE(r.new_place_id, mp.place_id) AS place_id, mp.id AS mention_id,
                 btrim(mp.review_context) AS text, a.id AS article_id, a.link AS source_url,
-                a.quality, {COMPANIONS_SQL} AS companions
+                a.quality, {COMPANIONS_SQL} AS companions, line.fits, line.rank
             FROM tb_mentioned_place mp
             JOIN tb_article_metadata a ON a.id = mp.article_id
             LEFT JOIN tb_place_redirect r ON r.old_place_id = mp.place_id
+            LEFT JOIN line ON line.mention_id = mp.id
+                AND line.place_id = COALESCE(r.new_place_id, mp.place_id)
             WHERE mp.place_id = ANY($1) AND btrim(mp.review_context) <> ''
         ) AS reason
         ORDER BY place_id, {REASON_ORDER_SQL}
@@ -653,6 +706,7 @@ async fn reasons(
     ))
     .bind(place::with_merged(db, ids).await?)
     .bind(companion)
+    .bind(themes)
     .fetch_all(db)
     .await
     .context("장소 이유 조회 중 오류가 발생했습니다.")?;

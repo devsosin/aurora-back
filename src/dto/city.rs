@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 pub struct CityPicksQuery {
     /// top (default) | first | parents | kids | couple | friends | solo | repeat
     pub view: Option<String>,
-    /// Comma-separated theme names: places of any of them, those of the most themes first
+    /// Comma-separated theme names: places of any of them. Those of the most themes come first,
+    /// then those of which the most people mention the themes
     pub themes: Option<String>,
     /// 0 (default) = the chosen list, 1 and up = the other places of the city
     pub page: Option<i64>,
@@ -68,10 +69,21 @@ pub struct ClosedReason {
 pub struct CityPicksResponse {
     pub city: String,
     pub view: ViewStatus,
+    /// Every theme that can be asked for, whatever `themes` asks. Empty = not known: the view is
+    /// closed, or no run of aurora-collector is active
+    pub themes: Vec<ThemeCount>,
     pub places: Vec<CityPlaceItem>,
     pub has_more: bool,
     /// Places on all pages
     pub total: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeCount {
+    pub name: &'static str,
+    /// Length of the chosen list of this view with only this theme
+    pub place_count: usize,
 }
 
 #[derive(Debug, Serialize)]

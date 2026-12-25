@@ -357,10 +357,79 @@ async fn a_merged_place_is_one_place_and_its_authors_count_once(db: PgPool) {
     assert_eq!(detail["inCity"]["city"], "타이베이");
     assert_eq!(detail["inCity"]["authorCount"], 5);
     assert_eq!(detail["inCity"]["companions"], tower["companions"]);
+    assert_eq!(get(&db, "/v1/places/11/reasons").await["total"], 8);
+    assert_eq!(get(&db, "/v1/places/11/articles").await["total"], 8);
     assert_eq!(detail["reasons"].as_array().unwrap().len(), 8);
     assert_eq!(detail["articles"].as_array().unwrap().len(), 8);
     assert_eq!(detail["themes"][0]["name"], "관광/명소");
     assert_eq!(detail["themes"][0]["score"], 3);
+}
+
+/// 13 authors with friends wrote better articles than the one with parents. The best one of all
+/// advises against the place.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_place_comes_with_a_first_page_and_useful_reasons_first(db: PgPool) {
+    place(&db, 1, "Tower", "관광명소", 121.5).await;
+    let mut friends = Vec::new();
+    for i in 0..12 {
+        friends.push(article(&db, &format!("f{i}"), Some(FRIENDS), &["타이베이"], &[1]).await);
+    }
+    // Named twice with the same text: one reason.
+    let against = article(&db, "f99", Some(FRIENDS), &["타이베이"], &[1, 1]).await;
+    run(
+        &db,
+        "UPDATE tb_mentioned_place SET review_context = '비추천' WHERE article_id =
+             (SELECT max(article_id) FROM tb_mentioned_place)",
+    )
+    .await;
+    run(
+        &db,
+        "UPDATE tb_article_metadata SET quality = 99 WHERE link LIKE '%/f99/%'",
+    )
+    .await;
+    let parents = article(&db, "p0", Some(PARENTS), &["타이베이"], &[1]).await;
+
+    let detail = get(&db, "/v1/places/1").await;
+    let of = |rows: &Value, key: &str| -> Vec<i64> {
+        let rows = rows.as_array().unwrap().iter();
+        rows.map(|row| row[key].as_i64().unwrap()).collect()
+    };
+    assert_eq!(of(&detail["reasons"], "articleId"), friends[..10]);
+    assert_eq!(detail["reasonCount"], 14);
+    assert_eq!(detail["articleCount"], 14);
+    assert_eq!(detail["authorCount"], 14);
+    assert_eq!(detail["articles"].as_array().unwrap().len(), 10);
+    assert_eq!(detail["articles"][0]["id"], against);
+
+    // The next page has the rest: the one against comes last.
+    let next = get(&db, "/v1/places/1/reasons?page=1").await;
+    let rest = [friends[10], friends[11], parents, against];
+    assert_eq!(of(&next["reasons"], "articleId"), rest);
+    assert_eq!(
+        (&next["total"], &next["hasMore"]),
+        (&14.into(), &false.into())
+    );
+    let first = get(&db, "/v1/places/1/reasons").await;
+    assert_eq!(first["reasons"], detail["reasons"]);
+    assert_eq!(first["hasMore"], true);
+
+    let articles = get(&db, "/v1/places/1/articles").await;
+    assert_eq!(articles["articles"], detail["articles"]);
+    assert_eq!(
+        (&articles["total"], &articles["hasMore"]),
+        (&14.into(), &true.into())
+    );
+    let last = get(&db, "/v1/places/1/articles?page=2&pageSize=5").await;
+    assert_eq!(of(&last["articles"], "id").len(), 4);
+    assert_eq!(last["hasMore"], false);
+    let beyond = get(&db, "/v1/places/1/articles?page=9223372036854775807").await;
+    assert_eq!(beyond["articles"], serde_json::json!([]));
+
+    // With a companion, its articles come first, as in the city lists.
+    let detail = get(&db, "/v1/places/1?companion=parents").await;
+    assert_eq!(detail["reasons"][0]["articleId"], parents);
+    let reasons = get(&db, "/v1/places/1/reasons?companion=parents&pageSize=1").await;
+    assert_eq!(of(&reasons["reasons"], "articleId"), [parents]);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -537,6 +606,16 @@ async fn unknown_names_are_errors(db: PgPool) {
         ("/v1/cities/아틀란티스/picks", StatusCode::NOT_FOUND),
         ("/v1/cities/아틀란티스/routes", StatusCode::NOT_FOUND),
         ("/v1/places/999", StatusCode::NOT_FOUND),
+        ("/v1/places/999/reasons", StatusCode::NOT_FOUND),
+        ("/v1/places/999/articles", StatusCode::NOT_FOUND),
+        (
+            "/v1/places/50?companion=aliens",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/v1/places/50/reasons?companion=aliens",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
         ("/v1/cities/타이페이/picks", StatusCode::OK),
         (
             "/v1/cities/타이베이/picks?view=aliens",

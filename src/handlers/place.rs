@@ -5,8 +5,9 @@ use axum::{
 
 use crate::{
     dto::place::{
-        MapPlacesRequest, PaginationQuery, PlaceDetailResponse, PlaceMentionResponse,
-        PlacePinResponse, PlaceSearchItem, SearchPlacesQuery,
+        MapPlacesRequest, PaginationQuery, PlaceArticlesResponse, PlaceDetailResponse,
+        PlaceMentionResponse, PlacePinResponse, PlaceQuery, PlaceReasonsQuery,
+        PlaceReasonsResponse, PlaceSearchItem, SearchPlacesQuery,
     },
     error::AppResult,
     middleware::auth::OptionalAuthUser,
@@ -26,9 +27,42 @@ pub async fn get_map_places(
 pub async fn get_place(
     State(state): State<AppState>,
     Path(id): Path<i32>,
+    Query(query): Query<PlaceQuery>,
 ) -> AppResult<Json<PlaceDetailResponse>> {
-    let place = services::place::get_place(&state.db, id).await?;
+    let place = services::place::get_place(&state.db, id, query.companion.as_deref()).await?;
     Ok(Json(place))
+}
+
+pub async fn get_place_reasons(
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+    Query(query): Query<PlaceReasonsQuery>,
+) -> AppResult<Json<PlaceReasonsResponse>> {
+    let reasons = services::place::get_place_reasons(
+        &state.db,
+        id,
+        query.companion.as_deref(),
+        query.page.unwrap_or(0),
+        query
+            .page_size
+            .unwrap_or(services::place::DEFAULT_TEXT_PAGE),
+    )
+    .await?;
+    Ok(Json(reasons))
+}
+
+pub async fn get_place_articles(
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+    Query(pagination): Query<PaginationQuery>,
+) -> AppResult<Json<PlaceArticlesResponse>> {
+    let page = pagination.page.unwrap_or(0);
+    let page_size = pagination
+        .page_size
+        .unwrap_or(services::place::DEFAULT_TEXT_PAGE);
+
+    let articles = services::place::get_place_articles(&state.db, id, page, page_size).await?;
+    Ok(Json(articles))
 }
 
 pub async fn get_place_mentions(

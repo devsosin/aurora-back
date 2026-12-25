@@ -7,18 +7,20 @@ use crate::{
     dto::{
         city::PlaceReason,
         place::{
-            MapPlacesRequest, PlaceArticle, PlaceDetailResponse, PlaceMentionResponse,
-            PlacePinResponse, PlaceSearchItem,
+            MapPlacesRequest, PlaceArticle, PlaceArticlesResponse, PlaceDetailResponse,
+            PlaceMentionResponse, PlacePinResponse, PlaceReasonsResponse, PlaceSearchItem,
         },
     },
     error::{AppError, AppResult},
     services::{
-        city::{self, AUTHOR_SQL, COMPANIONS_SQL},
+        city::{self, AUTHOR_SQL, COMPANIONS_SQL, REASON_ORDER_SQL},
         theme,
     },
 };
 
 const MAX_PAGE_SIZE: i64 = 50;
+/// Reasons and articles of a place on a page, when the request does not say
+pub const DEFAULT_TEXT_PAGE: i64 = 10;
 /// Bounds span (degrees) above which clustering kicks in
 const CLUSTER_THRESHOLD: f64 = 2.0;
 /// Max individual pins returned when not clustering
@@ -68,7 +70,26 @@ struct PlaceArticleRow {
     thumbnail: Option<String>,
     author: String,
     companions: Vec<String>,
-    review_context: Option<String>,
+}
+
+impl From<PlaceArticleRow> for PlaceArticle {
+    fn from(row: PlaceArticleRow) -> Self {
+        PlaceArticle {
+            id: row.id,
+            title: row.title,
+            source_url: row.source_url,
+            thumbnail: row.thumbnail,
+            companions: row.companions,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct PlaceReasonRow {
+    text: String,
+    article_id: i64,
+    source_url: String,
+    companions: Vec<String>,
 }
 
 pub async fn get_map_places(
@@ -273,19 +294,15 @@ pub async fn get_place_mentions(
         .collect())
 }
 
-pub async fn get_place(db: &PgPool, place_id: i32) -> AppResult<PlaceDetailResponse> {
+/// The page of reasons and articles that comes with the place is the first of the two lists below.
+pub async fn get_place(
+    db: &PgPool,
+    place_id: i32,
+    companion: Option<&str>,
+) -> AppResult<PlaceDetailResponse> {
+    city::check_companion(companion)?;
+    let place = find_kept(db, place_id).await?;
     let ids = with_merged(db, &[place_id]).await?;
-    let place: PlacePinRow = sqlx::query_as(
-        "SELECT p.id, p.name, p.category, ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng
-         FROM tb_place p
-         LEFT JOIN tb_place_redirect r ON r.old_place_id = $1
-         WHERE p.id = COALESCE(r.new_place_id, $1)",
-    )
-    .bind(place_id)
-    .fetch_optional(db)
-    .await
-    .context("장소 조회 중 오류가 발생했습니다.")?
-    .ok_or_else(|| AppError::NotFound(format!("장소 {place_id}를 찾을 수 없습니다.")))?;
 
     let aliases: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM (
@@ -304,52 +321,18 @@ pub async fn get_place(db: &PgPool, place_id: i32) -> AppResult<PlaceDetailRespo
     .await
     .context("장소 별칭 조회 중 오류가 발생했습니다.")?;
 
-    let rows: Vec<PlaceArticleRow> = sqlx::query_as(&format!(
-        "SELECT a.id, a.title, a.link AS source_url, a.thumbnail, {AUTHOR_SQL} AS author,
-             {COMPANIONS_SQL} AS companions, btrim(mp.review_context) AS review_context
-         FROM tb_mentioned_place mp
-         JOIN tb_article_metadata a ON a.id = mp.article_id
-         WHERE mp.place_id = ANY($1)
-         ORDER BY a.quality DESC NULLS LAST, a.id, mp.sequence ASC NULLS LAST, mp.id"
-    ))
-    .bind(&ids)
-    .fetch_all(db)
-    .await
-    .context("장소의 아티클 조회 중 오류가 발생했습니다.")?;
-
+    let articles = articles_of(db, &ids).await?;
+    let reasons = reasons_of(db, &ids, companion).await?;
     let themes = theme::of_places(db, &[(place.id, &place.category)])
         .await?
         .remove(&place.id)
         .unwrap_or_default();
     let in_city = city::place_in_city(db, place.id, &ids).await?;
 
-    let authors: HashSet<&str> = rows.iter().map(|r| r.author.as_str()).collect();
+    let authors: HashSet<&str> = articles.iter().map(|a| a.author.as_str()).collect();
     let author_count = authors.len() as i64;
-    let mut reasons: Vec<PlaceReason> = Vec::new();
-    let mut articles: Vec<PlaceArticle> = Vec::new();
-    for row in rows {
-        // The rows of an article follow each other.
-        if let Some(text) = row.review_context.filter(|text| !text.is_empty()) {
-            let same = |r: &PlaceReason| r.article_id == row.id && r.text == text;
-            if !reasons.iter().rev().any(same) {
-                reasons.push(PlaceReason {
-                    text,
-                    article_id: row.id,
-                    source_url: row.source_url.clone(),
-                    companions: row.companions.clone(),
-                });
-            }
-        }
-        if articles.last().is_none_or(|article| article.id != row.id) {
-            articles.push(PlaceArticle {
-                id: row.id,
-                title: row.title,
-                source_url: row.source_url,
-                thumbnail: row.thumbnail,
-                companions: row.companions,
-            });
-        }
-    }
+    let article_count = articles.len();
+    let reason_count = reasons.len();
 
     Ok(PlaceDetailResponse {
         id: place.id,
@@ -364,9 +347,135 @@ pub async fn get_place(db: &PgPool, place_id: i32) -> AppResult<PlaceDetailRespo
             .collect(),
         author_count,
         in_city,
-        reasons,
-        articles,
+        reasons: page_of(reasons, 0, DEFAULT_TEXT_PAGE),
+        reason_count,
+        articles: page_of(articles, 0, DEFAULT_TEXT_PAGE)
+            .into_iter()
+            .map(PlaceArticle::from)
+            .collect(),
+        article_count,
     })
+}
+
+pub async fn get_place_reasons(
+    db: &PgPool,
+    place_id: i32,
+    companion: Option<&str>,
+    page: i64,
+    page_size: i64,
+) -> AppResult<PlaceReasonsResponse> {
+    city::check_companion(companion)?;
+    find_kept(db, place_id).await?;
+    let ids = with_merged(db, &[place_id]).await?;
+    let reasons = reasons_of(db, &ids, companion).await?;
+    let total = reasons.len();
+    Ok(PlaceReasonsResponse {
+        has_more: has_more(total, page, page_size),
+        reasons: page_of(reasons, page, page_size),
+        total,
+    })
+}
+
+pub async fn get_place_articles(
+    db: &PgPool,
+    place_id: i32,
+    page: i64,
+    page_size: i64,
+) -> AppResult<PlaceArticlesResponse> {
+    find_kept(db, place_id).await?;
+    let ids = with_merged(db, &[place_id]).await?;
+    let articles = articles_of(db, &ids).await?;
+    let total = articles.len();
+    Ok(PlaceArticlesResponse {
+        has_more: has_more(total, page, page_size),
+        articles: page_of(articles, page, page_size)
+            .into_iter()
+            .map(PlaceArticle::from)
+            .collect(),
+        total,
+    })
+}
+
+/// The place, or the one it was merged into.
+async fn find_kept(db: &PgPool, place_id: i32) -> AppResult<PlacePinRow> {
+    sqlx::query_as(
+        "SELECT p.id, p.name, p.category, ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng
+         FROM tb_place p
+         LEFT JOIN tb_place_redirect r ON r.old_place_id = $1
+         WHERE p.id = COALESCE(r.new_place_id, $1)",
+    )
+    .bind(place_id)
+    .fetch_optional(db)
+    .await
+    .context("장소 조회 중 오류가 발생했습니다.")?
+    .ok_or_else(|| AppError::NotFound(format!("장소 {place_id}를 찾을 수 없습니다.")))
+}
+
+/// Every article that names one of these places, the best first.
+async fn articles_of(db: &PgPool, ids: &[i32]) -> AppResult<Vec<PlaceArticleRow>> {
+    sqlx::query_as(&format!(
+        "SELECT a.id, a.title, a.link AS source_url, a.thumbnail, {AUTHOR_SQL} AS author,
+             {COMPANIONS_SQL} AS companions
+         FROM tb_article_metadata a
+         WHERE a.id IN (SELECT article_id FROM tb_mentioned_place WHERE place_id = ANY($1))
+         ORDER BY a.quality DESC NULLS LAST, a.id"
+    ))
+    .bind(ids)
+    .fetch_all(db)
+    .await
+    .context("장소의 아티클 조회 중 오류가 발생했습니다.")
+    .map_err(Into::into)
+}
+
+/// What the articles say about these places, each text of an article once, in the order by which
+/// the city lists choose their line.
+async fn reasons_of(
+    db: &PgPool,
+    ids: &[i32],
+    companion: Option<&str>,
+) -> AppResult<Vec<PlaceReason>> {
+    let rows: Vec<PlaceReasonRow> = sqlx::query_as(&format!(
+        "SELECT text, article_id, source_url, companions
+         FROM (
+             SELECT mp.id AS mention_id, btrim(mp.review_context) AS text, a.id AS article_id,
+                 a.link AS source_url, a.quality, {COMPANIONS_SQL} AS companions
+             FROM tb_mentioned_place mp
+             JOIN tb_article_metadata a ON a.id = mp.article_id
+             WHERE mp.place_id = ANY($1) AND btrim(mp.review_context) <> ''
+         ) AS reason
+         ORDER BY {REASON_ORDER_SQL}"
+    ))
+    .bind(ids)
+    .bind(companion)
+    .fetch_all(db)
+    .await
+    .context("장소 이유 조회 중 오류가 발생했습니다.")?;
+    let mut seen = HashSet::new();
+    Ok(rows
+        .into_iter()
+        .filter(|r| seen.insert((r.article_id, r.text.clone())))
+        .map(|r| PlaceReason {
+            text: r.text,
+            article_id: r.article_id,
+            source_url: r.source_url,
+            companions: r.companions,
+        })
+        .collect())
+}
+
+/// Page 0 is the first one.
+fn page_of<T>(all: Vec<T>, page: i64, page_size: i64) -> Vec<T> {
+    let size = page_size.clamp(1, MAX_PAGE_SIZE);
+    let skipped = page.max(0).saturating_mul(size);
+    all.into_iter()
+        .skip(skipped as usize)
+        .take(size as usize)
+        .collect()
+}
+
+fn has_more(total: usize, page: i64, page_size: i64) -> bool {
+    let size = page_size.clamp(1, MAX_PAGE_SIZE);
+    page.max(0).saturating_add(1).saturating_mul(size) < total as i64
 }
 
 /// The places called exactly `name`, now or by an alias, and every place merged with one of them.

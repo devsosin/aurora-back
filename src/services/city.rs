@@ -1,0 +1,858 @@
+//! The first screens of a city: a short chosen list of places per view, and real routes.
+//! The rules are those of DATA_PLAN.md 5.1 in aurora-collector.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::Context;
+use sqlx::{FromRow, PgPool};
+
+use crate::{
+    dto::city::{
+        CityOverviewItem, CityPicksQuery, CityPicksResponse, CityPlaceItem, CityRouteItem,
+        CityRoutesQuery, CityRoutesResponse, ClosedReason, CompanionStat, PlaceReason, RouteStop,
+        StopPlace, ViewStatus,
+    },
+    dto::place::PlaceInCity,
+    error::{AppError, AppResult},
+    services::{article::repeats_merged, place, theme},
+};
+
+// ── Thresholds ────────────────────────────────────────────────────────────────
+
+/// Authors a place needs in any chosen list; of that companion in a companion view.
+const MIN_PLACE_AUTHORS: i64 = 5;
+/// Longest chosen list.
+const MAX_PICKS: usize = 20;
+/// First visit: share of the city's authors that a place needs.
+const FIRST_VISIT_SHARE: f64 = 0.05;
+const FIRST_VISIT_SIGHTS: usize = 12;
+const FIRST_VISIT_FOOD: usize = 3;
+const MIN_LIFT: f64 = 1.3;
+/// Authors a companion view needs to open.
+const MIN_VIEW_AUTHORS: i64 = 25;
+/// Places any view needs to open. A city is listed when its `top` view is open.
+const MIN_VIEW_PLACES: usize = 8;
+/// Places farther from the middle of the city are day trips.
+const CITY_RADIUS_M: f64 = 40_000.0;
+/// Known places that make an article a route.
+const MIN_ROUTE_PLACES: i64 = 3;
+
+const DEFAULT_PAGE_SIZE: i64 = 20;
+const DEFAULT_ROUTES: i64 = 10;
+const MAX_PAGE_SIZE: i64 = 50;
+
+/// Never in a list of places to visit.
+const EXCLUDED_CATEGORIES: [&str; 2] = ["교통시설", "숙소"];
+const SIGHT_CATEGORIES: [&str; 3] = ["관광명소", "액티비티/테마파크", "액티비티"];
+const FOOD_CATEGORIES: [&str; 2] = ["식당", "카페"];
+
+/// Other spellings of a city in the articles, then the one that is shown.
+const CITY_SPELLINGS: [(&str, &str); 24] = [
+    ("타이페이", "타이베이"),
+    ("상해", "상하이"),
+    ("북경", "베이징"),
+    ("칭따오", "칭다오"),
+    ("청도", "칭다오"),
+    ("다롄", "대련"),
+    ("심천", "선전"),
+    ("서안", "시안"),
+    ("동경", "도쿄"),
+    ("키타큐슈", "기타큐슈"),
+    ("큐슈", "규슈"),
+    ("쿠알라룸프르", "쿠알라룸푸르"),
+    ("호찌민", "호치민"),
+    ("냐짱", "나트랑"),
+    ("크라비", "끄라비"),
+    ("꼬사무이", "코사무이"),
+    ("발리 우붓", "우붓"),
+    ("하와이 오아후", "오아후"),
+    ("LA", "로스앤젤레스"),
+    ("로스엔젤레스", "로스앤젤레스"),
+    ("라스베이거스", "라스베가스"),
+    ("프랑크프루트", "프랑크푸르트"),
+    ("빈", "비엔나"),
+    ("신베이시", "신베이"),
+];
+
+/// Shops with many branches: a list shows one of them. Written like `place_name_norm` does.
+const CHAINS: [&str; 33] = [
+    "돈키",
+    "이치란",
+    "딘타이펑",
+    "까르푸",
+    "롯데마트",
+    "키키레스토랑",
+    "라뜰리에",
+    "세븐일레븐",
+    "스타벅스",
+    "패밀리마트",
+    "훼미리마트",
+    "로손",
+    "왓슨스",
+    "맥도날드",
+    "버거킹",
+    "다이소",
+    "유니클로",
+    "무인양품",
+    "마츠모토키요시",
+    "다이코쿠드럭",
+    "콩카페",
+    "파이브가이즈",
+    "크리스피크림",
+    "하이디라오",
+    "팝마트",
+    "올리브영",
+    "루이싱커피",
+    "블루보틀",
+    "칼디",
+    "차트라뮤",
+    "애프터유",
+    "mk수끼",
+    "빅c",
+];
+
+// ── Shared SQL ────────────────────────────────────────────────────────────────
+
+/// The blog a post is in, for counting people instead of posts. It never leaves the server.
+pub(crate) const AUTHOR_SQL: &str =
+    r"COALESCE(lower(substring(a.link FROM 'blog\.naver\.com/([^/?]+)/\d')), a.link)";
+
+/// Who the author went with, as the keys of `COMPANIONS`. Empty = the article does not say, or
+/// only lets one guess. An article with two kinds counts for both.
+pub(crate) const COMPANIONS_SQL: &str = "CASE WHEN a.companion LIKE '%추정%' THEN '{}'
+    ELSE array_remove(ARRAY[
+        CASE WHEN a.companion LIKE '%부모님%' THEN 'parents' END,
+        CASE WHEN a.companion LIKE '%아이%' THEN 'kids' END,
+        CASE WHEN a.companion ~ '연인|부부|배우자' THEN 'couple' END,
+        CASE WHEN a.companion LIKE '%친구%' THEN 'friends' END,
+        CASE WHEN a.companion LIKE '%나홀로%' THEN 'solo' END
+    ]::text[], NULL) END";
+
+/// Whether the article says who the author went with, also someone without a view: a group.
+const COMPANION_KNOWN_SQL: &str = "(a.companion IS NOT NULL AND a.companion !~ '추정|^(null)?$')";
+
+// ── Views ─────────────────────────────────────────────────────────────────────
+
+struct Companion {
+    key: &'static str,
+    label: &'static str,
+}
+
+const COMPANIONS: [Companion; 5] = [
+    Companion {
+        key: "parents",
+        label: "부모님",
+    },
+    Companion {
+        key: "kids",
+        label: "아이",
+    },
+    Companion {
+        key: "couple",
+        label: "연인",
+    },
+    Companion {
+        key: "friends",
+        label: "친구",
+    },
+    Companion {
+        key: "solo",
+        label: "혼자",
+    },
+];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum View {
+    Top,
+    First,
+    /// Position in `COMPANIONS`
+    With(usize),
+    Repeat,
+}
+
+impl View {
+    const ALL: [View; 8] = [
+        View::Top,
+        View::First,
+        View::With(0),
+        View::With(1),
+        View::With(2),
+        View::With(3),
+        View::With(4),
+        View::Repeat,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            View::Top => "top",
+            View::First => "first",
+            View::With(who) => COMPANIONS[who].key,
+            View::Repeat => "repeat",
+        }
+    }
+
+    fn parse(key: &str) -> AppResult<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|view| view.key() == key)
+            .ok_or_else(|| AppError::Validation(format!("알 수 없는 보기입니다: {key}")))
+    }
+
+    fn companion(self) -> Option<&'static str> {
+        match self {
+            View::With(who) => Some(COMPANIONS[who].key),
+            _ => None,
+        }
+    }
+}
+
+// ── Statistics of a city ──────────────────────────────────────────────────────
+
+/// One place of a city. The columns of the city are the same in all its rows.
+#[derive(Debug, FromRow)]
+struct PlaceRow {
+    city: String,
+    country: Option<String>,
+    city_lat: f64,
+    city_lng: f64,
+    article_count: i64,
+    city_authors: i64,
+    /// Authors who say who they went with
+    city_known: i64,
+    /// Per companion, in the order of `COMPANIONS`
+    city_with: Vec<i64>,
+    id: i32,
+    name: String,
+    name_norm: String,
+    category: String,
+    lat: f64,
+    lng: f64,
+    authors: i64,
+    known: i64,
+    with: Vec<i64>,
+    has_reason: bool,
+}
+
+impl PlaceRow {
+    /// How much more often the authors with this companion name the place than all who say who
+    /// they went with.
+    fn lift(&self, who: usize) -> Option<f64> {
+        if self.with[who] < MIN_PLACE_AUTHORS {
+            return None;
+        }
+        let of_companion = self.with[who] as f64 / self.city_with[who] as f64;
+        let of_known = self.known as f64 / self.city_known as f64;
+        Some(of_companion / of_known)
+    }
+
+    fn companions(&self) -> Vec<CompanionStat> {
+        COMPANIONS
+            .iter()
+            .enumerate()
+            .map(|(who, companion)| CompanionStat {
+                companion: companion.key,
+                author_count: self.with[who],
+                lift: self.lift(who).map(|lift| (lift * 100.0).round() / 100.0),
+            })
+            .collect()
+    }
+
+    fn is_listed(&self) -> bool {
+        !EXCLUDED_CATEGORIES.contains(&self.category.as_str())
+    }
+
+    fn chain(&self) -> Option<&'static str> {
+        CHAINS
+            .into_iter()
+            .find(|chain| self.name_norm.contains(chain))
+    }
+}
+
+fn spellings() -> (Vec<&'static str>, Vec<&'static str>) {
+    CITY_SPELLINGS.into_iter().unzip()
+}
+
+fn shown_city(name: &str) -> &str {
+    let name = name.trim();
+    CITY_SPELLINGS
+        .into_iter()
+        .find(|(spelling, _)| *spelling == name)
+        .map_or(name, |(_, city)| city)
+}
+
+/// The places within reach of a city, or of every city with enough authors for a list. Counts
+/// articles about that city only, and people instead of articles, after merging places.
+/// Sorted by city, then by authors.
+async fn place_rows(db: &PgPool, city: Option<&str>) -> AppResult<Vec<PlaceRow>> {
+    let (spelled, shown) = spellings();
+    let with = |table: &str| {
+        let count = |c: &Companion| {
+            format!(
+                "count(DISTINCT {table}.author) FILTER (WHERE '{}' = ANY({table}.who))",
+                c.key
+            )
+        };
+        format!("ARRAY[{}]", COMPANIONS.each_ref().map(count).join(", "))
+    };
+    let sql = format!(
+        r#"
+        WITH article AS MATERIALIZED (
+            SELECT a.id, COALESCE(s.city, a.city[1]) AS city, a.country[1] AS country,
+                {AUTHOR_SQL} AS author, {COMPANIONS_SQL} AS who,
+                {COMPANION_KNOWN_SQL} AS known
+            FROM tb_article_metadata a
+            LEFT JOIN unnest($2::text[], $3::text[]) AS s(spelled, city) ON s.spelled = a.city[1]
+            WHERE cardinality(a.city) = 1
+              AND ($1::text IS NULL OR COALESCE(s.city, a.city[1]) = $1)
+        ), city AS (
+            SELECT a.city, mode() WITHIN GROUP (ORDER BY a.country) AS country,
+                count(*) AS article_count,
+                count(DISTINCT a.author) AS city_authors,
+                count(DISTINCT a.author) FILTER (WHERE a.known) AS city_known,
+                {city_with} AS city_with
+            FROM article a
+            GROUP BY a.city
+            HAVING $1 IS NOT NULL OR count(DISTINCT a.author) >= $4
+        ), visit AS MATERIALIZED (
+            SELECT a.city, a.id, a.author, a.who, a.known,
+                COALESCE(r.new_place_id, mp.place_id) AS place_id,
+                bool_or(btrim(mp.review_context) <> '') AS has_reason
+            FROM article a
+            JOIN city c ON c.city = a.city
+            JOIN tb_mentioned_place mp ON mp.article_id = a.id AND mp.place_id IS NOT NULL
+            LEFT JOIN tb_place_redirect r ON r.old_place_id = mp.place_id
+            GROUP BY 1, 2, 3, 4, 5, 6
+        ), middle AS (
+            SELECT v.city,
+                percentile_cont(0.5) WITHIN GROUP (ORDER BY ST_Y(p.geom)) AS lat,
+                percentile_cont(0.5) WITHIN GROUP (ORDER BY ST_X(p.geom)) AS lng
+            FROM visit v JOIN tb_place p ON p.id = v.place_id
+            GROUP BY v.city
+        ), stat AS (
+            SELECT v.city, v.place_id,
+                count(DISTINCT v.author) AS authors,
+                count(DISTINCT v.author) FILTER (WHERE v.known) AS known,
+                {place_with} AS with_whom,
+                COALESCE(bool_or(v.has_reason), FALSE) AS has_reason
+            FROM visit v
+            GROUP BY v.city, v.place_id
+        )
+        SELECT c.city, c.country, m.lat AS city_lat, m.lng AS city_lng,
+            c.article_count, c.city_authors, c.city_known, c.city_with,
+            p.id, p.name, place_name_norm(p.name) AS name_norm, p.category,
+            ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng,
+            s.authors, s.known, s.with_whom AS "with", s.has_reason
+        FROM stat s
+        JOIN city c ON c.city = s.city
+        JOIN middle m ON m.city = s.city
+        JOIN tb_place p ON p.id = s.place_id
+        WHERE ST_DistanceSphere(p.geom, ST_SetSRID(ST_MakePoint(m.lng, m.lat), 4326)) <= $5
+        ORDER BY c.city_authors DESC, c.city, s.authors DESC, p.id
+        "#,
+        city_with = with("a"),
+        place_with = with("v"),
+    );
+    let rows = sqlx::query_as(&sql)
+        .bind(city)
+        .bind(spelled)
+        .bind(shown)
+        .bind(MIN_PLACE_AUTHORS)
+        .bind(CITY_RADIUS_M)
+        .fetch_all(db)
+        .await
+        .context("도시 장소 집계 중 오류가 발생했습니다.")?;
+    Ok(rows)
+}
+
+// ── Choosing ──────────────────────────────────────────────────────────────────
+
+/// The chosen list of a view. `places` are those of one city, the most authors first; `themed`
+/// has the number of asked themes per place and moves places with more of them up.
+fn choose<'a>(
+    view: View,
+    places: &[&'a PlaceRow],
+    themed: &HashMap<i32, usize>,
+) -> Vec<&'a PlaceRow> {
+    let mut passed: Vec<(&PlaceRow, f64)> = places
+        .iter()
+        .filter(|p| p.has_reason && p.authors >= MIN_PLACE_AUTHORS)
+        .filter_map(|p| {
+            let score = match view {
+                View::Top => p.authors as f64,
+                View::First => {
+                    let share = p.authors as f64 / p.city_authors as f64;
+                    (share >= FIRST_VISIT_SHARE).then_some(p.authors as f64)?
+                }
+                View::With(who) => p.lift(who).filter(|lift| *lift >= MIN_LIFT)?,
+                View::Repeat => return None,
+            };
+            Some((*p, score))
+        })
+        .collect();
+    let themes_of = |p: &PlaceRow| themed.get(&p.id).copied().unwrap_or(0);
+    let of_view = |p: &PlaceRow| match view {
+        View::With(who) => p.with[who],
+        _ => p.authors,
+    };
+    passed.sort_by(|(a, a_score), (b, b_score)| {
+        themes_of(b)
+            .cmp(&themes_of(a))
+            .then(b_score.total_cmp(a_score))
+            .then(of_view(b).cmp(&of_view(a)))
+            .then(a.id.cmp(&b.id))
+    });
+
+    let (mut sights, mut food) = (0, 0);
+    let mut chains = HashSet::new();
+    let mut chosen = Vec::new();
+    for (place, _) in passed {
+        // First visit: a number of sights, a few places to eat, nothing else.
+        let mut slot = None;
+        if view == View::First {
+            let category = place.category.as_str();
+            let (count, max) = if SIGHT_CATEGORIES.contains(&category) {
+                (&mut sights, FIRST_VISIT_SIGHTS)
+            } else if FOOD_CATEGORIES.contains(&category) {
+                (&mut food, FIRST_VISIT_FOOD)
+            } else {
+                continue;
+            };
+            if *count == max {
+                continue;
+            }
+            slot = Some(count);
+        }
+        if place.chain().is_some_and(|chain| !chains.insert(chain)) {
+            continue;
+        }
+        if let Some(count) = slot {
+            *count += 1;
+        }
+        chosen.push(place);
+        if chosen.len() == MAX_PICKS {
+            break;
+        }
+    }
+    chosen
+}
+
+fn status(view: View, places: &[&PlaceRow]) -> ViewStatus {
+    let place_count = choose(view, places, &HashMap::new()).len();
+    let author_count = places.first().map_or(0, |p| match view {
+        View::With(who) => p.city_with[who],
+        View::Repeat => 0,
+        _ => p.city_authors,
+    });
+    let closed_reason = match view {
+        View::Repeat => Some(ClosedReason {
+            code: "NO_DATA",
+            message: "재방문 여부를 아는 글이 아직 없습니다.".to_owned(),
+        }),
+        View::With(who) if author_count < MIN_VIEW_AUTHORS => Some(ClosedReason {
+            code: "NOT_ENOUGH_AUTHORS",
+            message: format!(
+                "동행이 '{}'인 작성자가 {author_count}명입니다. {MIN_VIEW_AUTHORS}명부터 보여 줍니다.",
+                COMPANIONS[who].label
+            ),
+        }),
+        _ if place_count < MIN_VIEW_PLACES => Some(ClosedReason {
+            code: "NOT_ENOUGH_PLACES",
+            message: format!(
+                "기준을 넘은 장소가 {place_count}곳입니다. {MIN_VIEW_PLACES}곳부터 보여 줍니다."
+            ),
+        }),
+        _ => None,
+    };
+    ViewStatus {
+        view: view.key(),
+        open: closed_reason.is_none(),
+        closed_reason,
+        author_count,
+        place_count,
+    }
+}
+
+// ── Endpoints ─────────────────────────────────────────────────────────────────
+
+/// Cities whose `top` view is open, the most authors first.
+pub async fn list_cities(db: &PgPool) -> AppResult<Vec<CityOverviewItem>> {
+    let rows = place_rows(db, None).await?;
+    Ok(rows
+        .chunk_by(|a, b| a.city == b.city)
+        .filter_map(|rows| {
+            let places: Vec<_> = rows.iter().filter(|p| p.is_listed()).collect();
+            let views = View::ALL.map(|view| status(view, &places));
+            let city = &rows[0];
+            views[0].open.then(|| CityOverviewItem {
+                city: city.city.clone(),
+                country: city.country.clone(),
+                lat: city.city_lat,
+                lng: city.city_lng,
+                article_count: city.article_count,
+                author_count: city.city_authors,
+                place_count: places.len(),
+                views: views.into(),
+            })
+        })
+        .collect())
+}
+
+/// Page 0 is the chosen list, whatever its length. The pages after it have the other places of
+/// the city, the most authors first in every view: a lift of a few authors means nothing.
+pub async fn get_city_picks(
+    db: &PgPool,
+    city: &str,
+    query: CityPicksQuery,
+) -> AppResult<CityPicksResponse> {
+    let view = View::parse(query.view.as_deref().unwrap_or("top"))?;
+    let themes = theme::parse(query.themes.as_deref())?;
+    let page = usize::try_from(query.page.unwrap_or(0)).unwrap_or(0);
+    let page_size = query
+        .page_size
+        .unwrap_or(DEFAULT_PAGE_SIZE)
+        .clamp(1, MAX_PAGE_SIZE) as usize;
+    let city = shown_city(city);
+
+    let rows = place_rows(db, Some(city)).await?;
+    if rows.is_empty() {
+        return Err(unknown_city(city));
+    }
+    let mut places: Vec<_> = rows.iter().filter(|p| p.is_listed()).collect();
+    let status = status(view, &places);
+    if !status.open {
+        return Ok(CityPicksResponse {
+            city: city.to_owned(),
+            view: status,
+            places: vec![],
+            has_more: false,
+            total: 0,
+        });
+    }
+
+    // Asked themes that a place surely has, and those that it may have: only for later pages.
+    let (mut sure, mut maybe) = (HashMap::new(), HashMap::new());
+    if !themes.is_empty() {
+        let of: Vec<_> = places.iter().map(|p| (p.id, p.category.as_str())).collect();
+        for (id, scores) in theme::of_places(db, &of).await? {
+            let count = |min: i16| {
+                let asked = scores.iter().filter(|s| themes.contains(&s.name));
+                asked.filter(|s| s.score >= min).count()
+            };
+            sure.insert(id, count(theme::MIN_SCORE));
+            maybe.insert(id, count(1));
+        }
+        places.retain(|p| maybe[&p.id] > 0);
+    }
+
+    let sure_places: Vec<_> = places
+        .iter()
+        .copied()
+        .filter(|p| themes.is_empty() || sure[&p.id] > 0)
+        .collect();
+    let picks = choose(view, &sure_places, &sure);
+    let total = places.len();
+    let chosen = picks.len();
+    let shown: Vec<&PlaceRow> = if page == 0 {
+        picks
+    } else {
+        let ids: HashSet<i32> = picks.iter().map(|p| p.id).collect();
+        places.retain(|p| !ids.contains(&p.id));
+        // Stable: places with as many themes stay in the order of their authors.
+        places.sort_by_key(|p| std::cmp::Reverse(maybe.get(&p.id).copied().unwrap_or(0)));
+        let skipped = (page - 1).saturating_mul(page_size);
+        places.into_iter().skip(skipped).take(page_size).collect()
+    };
+    let has_more = chosen.saturating_add(page.saturating_mul(page_size)) < total;
+
+    let ids: Vec<i32> = shown.iter().map(|p| p.id).collect();
+    let mut reasons = reasons(db, &ids, view.companion()).await?;
+    Ok(CityPicksResponse {
+        city: city.to_owned(),
+        view: status,
+        places: shown
+            .into_iter()
+            .map(|p| CityPlaceItem {
+                id: p.id,
+                name: p.name.clone(),
+                category: p.category.clone(),
+                lat: p.lat,
+                lng: p.lng,
+                author_count: p.authors,
+                reason: reasons.remove(&p.id),
+                companions: p.companions(),
+            })
+            .collect(),
+        has_more,
+        total,
+    })
+}
+
+#[derive(Debug, FromRow)]
+struct ReasonRow {
+    place_id: i32,
+    text: String,
+    article_id: i64,
+    source_url: String,
+    companions: Vec<String>,
+}
+
+/// One line per place: of an article with that companion if there is one, then of the best
+/// article. `companions` tells which it is. A line that advises against the place comes last.
+async fn reasons(
+    db: &PgPool,
+    ids: &[i32],
+    companion: Option<&str>,
+) -> AppResult<HashMap<i32, PlaceReason>> {
+    let rows: Vec<ReasonRow> = sqlx::query_as(&format!(
+        r#"
+        SELECT DISTINCT ON (place_id) place_id, text, article_id, source_url, companions
+        FROM (
+            SELECT COALESCE(r.new_place_id, mp.place_id) AS place_id, mp.id AS mention_id,
+                btrim(mp.review_context) AS text, a.id AS article_id, a.link AS source_url,
+                a.quality, {COMPANIONS_SQL} AS companions
+            FROM tb_mentioned_place mp
+            JOIN tb_article_metadata a ON a.id = mp.article_id
+            LEFT JOIN tb_place_redirect r ON r.old_place_id = mp.place_id
+            WHERE mp.place_id = ANY($1) AND btrim(mp.review_context) <> ''
+        ) AS reason
+        ORDER BY place_id, ($2::text IS NOT NULL AND $2 = ANY(companions)) DESC,
+            text ~ '비추천|추천하지', quality DESC NULLS LAST, mention_id
+        "#
+    ))
+    .bind(place::with_merged(db, ids).await?)
+    .bind(companion)
+    .fetch_all(db)
+    .await
+    .context("장소 이유 조회 중 오류가 발생했습니다.")?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let reason = PlaceReason {
+                text: r.text,
+                article_id: r.article_id,
+                source_url: r.source_url,
+                companions: r.companions,
+            };
+            (r.place_id, reason)
+        })
+        .collect())
+}
+
+/// The numbers of a place in the city whose articles name it most. None when that city is too far
+/// away or no article is about one city only.
+pub async fn place_in_city(
+    db: &PgPool,
+    kept_id: i32,
+    ids: &[i32],
+) -> AppResult<Option<PlaceInCity>> {
+    let (spelled, shown) = spellings();
+    let city: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(s.city, a.city[1]) AS shown
+         FROM tb_mentioned_place mp
+         JOIN tb_article_metadata a ON a.id = mp.article_id AND cardinality(a.city) = 1
+         LEFT JOIN unnest($2::text[], $3::text[]) AS s(spelled, city) ON s.spelled = a.city[1]
+         WHERE mp.place_id = ANY($1) AND a.city[1] IS NOT NULL
+         GROUP BY shown ORDER BY count(DISTINCT a.id) DESC, shown LIMIT 1",
+    )
+    .bind(ids)
+    .bind(spelled)
+    .bind(shown)
+    .fetch_optional(db)
+    .await
+    .context("장소의 도시 조회 중 오류가 발생했습니다.")?;
+    let Some(city) = city else { return Ok(None) };
+    let rows = place_rows(db, Some(&city)).await?;
+    let row = rows.iter().find(|p| p.id == kept_id);
+    Ok(row.map(|p| PlaceInCity {
+        city,
+        author_count: p.authors,
+        companions: p.companions(),
+    }))
+}
+
+#[derive(Debug, FromRow)]
+struct RouteRow {
+    id: i64,
+    title: String,
+    link: String,
+    thumbnail: Option<String>,
+    companions: Vec<String>,
+    duration: Option<String>,
+    themes: Vec<String>,
+}
+
+#[derive(Debug, FromRow)]
+struct StopRow {
+    article_id: i64,
+    sequence: Option<i32>,
+    review_context: Option<String>,
+    /// The linked place. It differs from `place_id` when that place was merged.
+    stored_place_id: Option<i32>,
+    place_id: Option<i32>,
+    name: Option<String>,
+    category: Option<String>,
+    lat: Option<f64>,
+    lng: Option<f64>,
+}
+
+/// Course articles about this city only, the best first, each with its places in order.
+pub async fn get_city_routes(
+    db: &PgPool,
+    city: &str,
+    query: CityRoutesQuery,
+) -> AppResult<CityRoutesResponse> {
+    let companion = query.companion.as_deref();
+    if let Some(key) = companion.filter(|key| COMPANIONS.iter().all(|c| c.key != *key)) {
+        return Err(AppError::Validation(format!(
+            "알 수 없는 동행입니다: {key}"
+        )));
+    }
+    let themes = theme::parse(query.themes.as_deref())?;
+    let page = query.page.unwrap_or(0).max(0);
+    let page_size = query
+        .page_size
+        .unwrap_or(DEFAULT_ROUTES)
+        .clamp(1, MAX_PAGE_SIZE);
+    let offset = page.saturating_mul(page_size);
+    let city = shown_city(city);
+    let names: Vec<&str> = CITY_SPELLINGS
+        .into_iter()
+        .filter(|(_, shown)| *shown == city)
+        .map(|(spelling, _)| spelling)
+        .chain([city])
+        .collect();
+
+    let known: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM tb_article_metadata
+         WHERE cardinality(city) = 1 AND city[1] = ANY($1))",
+    )
+    .bind(&names)
+    .fetch_one(db)
+    .await
+    .context("도시 조회 중 오류가 발생했습니다.")?;
+    if !known {
+        return Err(unknown_city(city));
+    }
+
+    let matching = format!(
+        r#"
+        SELECT * FROM (
+            SELECT a.id, a.title, a.link, a.thumbnail, {COMPANIONS_SQL} AS companions,
+                a.duration, a.quality,
+                ARRAY(
+                    SELECT t.name::text
+                    FROM tb_theme_meta tm JOIN tb_theme t ON t.id = tm.theme_id
+                    WHERE tm.article_id = a.id ORDER BY tm.score DESC NULLS LAST, t.id
+                ) AS themes
+            FROM tb_article_metadata a
+            WHERE cardinality(a.city) = 1 AND a.city[1] = ANY($1) AND a.post_type = 'course'
+              AND $4 <= (
+                  SELECT count(DISTINCT COALESCE(r.new_place_id, mp.place_id))
+                  FROM tb_mentioned_place mp
+                  LEFT JOIN tb_place_redirect r ON r.old_place_id = mp.place_id
+                  WHERE mp.article_id = a.id
+              )
+        ) AS route
+        WHERE ($2::text IS NULL OR $2 = ANY(companions)) AND themes @> $3
+        "#
+    );
+    let rows: Vec<RouteRow> = sqlx::query_as(&format!(
+        "{matching} ORDER BY quality DESC NULLS LAST, id LIMIT $5 OFFSET $6"
+    ))
+    .bind(&names)
+    .bind(companion)
+    .bind(&themes)
+    .bind(MIN_ROUTE_PLACES)
+    .bind(page_size)
+    .bind(offset)
+    .fetch_all(db)
+    .await
+    .context("도시 동선 조회 중 오류가 발생했습니다.")?;
+    let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM ({matching}) AS matching"))
+        .bind(&names)
+        .bind(companion)
+        .bind(&themes)
+        .bind(MIN_ROUTE_PLACES)
+        .fetch_one(db)
+        .await
+        .context("도시 동선 개수 조회 중 오류가 발생했습니다.")?;
+
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let mut stops = stops(db, &ids).await?;
+    Ok(CityRoutesResponse {
+        city: city.to_owned(),
+        has_more: offset.saturating_add(rows.len() as i64) < total,
+        routes: rows
+            .into_iter()
+            .map(|r| CityRouteItem {
+                stops: stops.remove(&r.id).unwrap_or_default(),
+                article_id: r.id,
+                title: r.title,
+                source_url: r.link,
+                thumbnail: r.thumbnail,
+                companions: r.companions,
+                duration: r.duration,
+                themes: r.themes,
+            })
+            .collect(),
+        total,
+    })
+}
+
+async fn stops(db: &PgPool, article_ids: &[i64]) -> AppResult<HashMap<i64, Vec<RouteStop>>> {
+    let mut rows: Vec<StopRow> = sqlx::query_as(
+        r#"
+        SELECT mp.article_id, mp.sequence, mp.review_context, mp.place_id AS stored_place_id,
+            p.id AS place_id, p.name, p.category, ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng
+        FROM tb_mentioned_place mp
+        LEFT JOIN tb_place_redirect r ON r.old_place_id = mp.place_id
+        LEFT JOIN tb_place p ON p.id = COALESCE(r.new_place_id, mp.place_id)
+        WHERE mp.article_id = ANY($1)
+        ORDER BY mp.article_id, mp.sequence ASC NULLS LAST, mp.id
+        "#,
+    )
+    .bind(article_ids)
+    .fetch_all(db)
+    .await
+    .context("동선의 장소 조회 중 오류가 발생했습니다.")?;
+    rows.dedup_by(|next, kept| {
+        let (Some(next_stored), Some(next_id)) = (next.stored_place_id, next.place_id) else {
+            return false;
+        };
+        let (Some(kept_stored), Some(kept_id)) = (kept.stored_place_id.as_mut(), kept.place_id)
+        else {
+            return false;
+        };
+        let repeats = next.article_id == kept.article_id
+            && repeats_merged((next_stored, next_id), (kept_stored, kept_id));
+        if repeats && kept.review_context.is_none() {
+            kept.review_context = next.review_context.take();
+        }
+        repeats
+    });
+
+    let mut stops: HashMap<i64, Vec<RouteStop>> = HashMap::new();
+    for row in rows {
+        let of_article = stops.entry(row.article_id).or_default();
+        let place = match (row.place_id, row.name, row.category, row.lat, row.lng) {
+            (Some(id), Some(name), Some(category), Some(lat), Some(lng)) => Some(StopPlace {
+                id,
+                name,
+                category,
+                lat,
+                lng,
+            }),
+            _ => None,
+        };
+        of_article.push(RouteStop {
+            sequence: row.sequence.unwrap_or(of_article.len() as i32 + 1),
+            place,
+            review_context: row.review_context,
+        });
+    }
+    Ok(stops)
+}
+
+fn unknown_city(city: &str) -> AppError {
+    AppError::NotFound(format!("도시 {city}를 찾을 수 없습니다."))
+}

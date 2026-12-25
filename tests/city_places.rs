@@ -1,0 +1,554 @@
+//! The chosen lists, place details and real routes of a city.
+
+mod common;
+
+use axum::http::StatusCode;
+use serde_json::Value;
+use sqlx::PgPool;
+
+use common::{app, get_json, test_config};
+
+const PARENTS: &str = "가족(부모님동반)";
+const FRIENDS: &str = "친구";
+
+/// 30 authors went with parents (p0..) and 30 with friends (f0..). They all name hotel 50.
+/// Sights 1 to 9 have 10 authors with parents and these many with friends: the lift for parents
+/// goes from 2.0 (place 1) down to 1.33 (places 6 to 8) and 1.25 (place 9).
+const WITH_FRIENDS: [i64; 9] = [0, 1, 2, 3, 4, 5, 5, 5, 6];
+
+async fn run(db: &PgPool, sql: &str) {
+    sqlx::query(sql).execute(db).await.unwrap();
+}
+
+async fn place(db: &PgPool, id: i32, name: &str, category: &str, lng: f64) {
+    sqlx::query(
+        "INSERT INTO tb_place (id, name, category, geom)
+         VALUES ($1, $2, $3, ST_SetSRID(ST_MakePoint($4, 25.0), 4326))",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(category)
+    .bind(lng)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+/// An article about `cities` that names each place once, with "<author> at <place>" as its text.
+async fn article(
+    db: &PgPool,
+    author: &str,
+    companion: Option<&str>,
+    cities: &[&str],
+    places: &[i32],
+) -> i64 {
+    // Friends write the better articles.
+    let quality = if author.starts_with('f') { 90.0 } else { 50.0 };
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO tb_article_metadata (title, link, companion, city, country, post_type, quality)
+         VALUES ($1, 'https://blog.naver.com/' || $1 || '/' || (random() * 1e9)::int,
+                 $2, $3, '{대만}', 'course', $4)
+         RETURNING id",
+    )
+    .bind(author)
+    .bind(companion)
+    .bind(cities)
+    .bind(quality as f32)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    for (sequence, place) in places.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO tb_mentioned_place (article_id, place_id, sequence, review_context)
+             VALUES ($1, $2, $3, $4 || ' at ' || $2)",
+        )
+        .bind(id)
+        .bind(place)
+        .bind(sequence as i32 + 1)
+        .bind(author)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+    id
+}
+
+async fn seed(db: &PgPool) {
+    for id in 1..=9 {
+        place(db, id, &format!("Sight {id}"), "관광명소", 121.5).await;
+    }
+    place(db, 50, "Hotel", "숙소", 121.5).await;
+    for i in 0..30 {
+        let sights = (1..=9).zip(WITH_FRIENDS);
+        let parents: Vec<i32> = if i < 10 { (1..=9).collect() } else { vec![] };
+        let parents = [parents, vec![50]].concat();
+        let friends = sights.filter(|(_, friends)| i < *friends);
+        let friends: Vec<i32> = friends.map(|(id, _)| id).chain([50]).collect();
+        article(db, &format!("p{i}"), Some(PARENTS), &["타이베이"], &parents).await;
+        // The other spelling of the city is the same city.
+        article(db, &format!("f{i}"), Some(FRIENDS), &["타이페이"], &friends).await;
+    }
+}
+
+async fn get(db: &PgPool, uri: &str) -> Value {
+    let (status, body) = get_json(app(db.clone(), test_config()), &encode(uri), None).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    body
+}
+
+async fn status(db: &PgPool, uri: &str) -> StatusCode {
+    let (status, body) = get_json(app(db.clone(), test_config()), &encode(uri), None).await;
+    if status != StatusCode::OK {
+        assert!(body["message"].is_string() && body["error_code"].is_string());
+    }
+    status
+}
+
+/// Percent-encodes what is not ASCII.
+fn encode(uri: &str) -> String {
+    let encoded = uri.bytes().map(|byte| match byte {
+        b' ' | 0x80.. => format!("%{byte:02X}"),
+        _ => char::from(byte).to_string(),
+    });
+    encoded.collect()
+}
+
+async fn picks(db: &PgPool, query: &str) -> Value {
+    get(db, &format!("/v1/cities/타이베이/picks?{query}")).await
+}
+
+fn ids(body: &Value) -> Vec<i64> {
+    let places = body["places"].as_array().unwrap().iter();
+    places.map(|p| p["id"].as_i64().unwrap()).collect()
+}
+
+fn find(body: &Value, id: i64) -> &Value {
+    let places = body["places"].as_array().unwrap();
+    places.iter().find(|p| p["id"] == id).unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn top_counts_authors_and_leaves_out_what_is_no_place_to_visit(db: PgPool) {
+    seed(&db).await;
+    place(&db, 10, "Four authors", "관광명소", 121.5).await;
+    place(&db, 11, "Day trip", "관광명소", 122.5).await;
+    place(&db, 12, "Station", "교통시설", 121.5).await;
+    for i in 0..4 {
+        article(&db, &format!("p{i}"), Some(PARENTS), &["타이베이"], &[10]).await;
+    }
+    // Neither the same person again, in another case, nor an article about two cities.
+    article(&db, "P0", Some(PARENTS), &["타이베이"], &[10]).await;
+    article(&db, "new", None, &["타이베이", "가오슝"], &[10]).await;
+    for i in 0..6 {
+        article(&db, &format!("p{i}"), None, &["타이베이"], &[11, 12]).await;
+    }
+
+    let top = picks(&db, "").await;
+    assert_eq!(ids(&top), [9, 6, 7, 8, 5, 4, 3, 2, 1]);
+    assert_eq!(top["view"]["view"], "top");
+    assert_eq!(top["view"]["open"], true);
+    assert_eq!(top["view"]["authorCount"], 60);
+    assert_eq!(top["places"][0]["authorCount"], 16);
+    assert_eq!(top["places"][0]["name"], "Sight 9");
+    assert_eq!(top["places"][0]["category"], "관광명소");
+    assert_eq!(top["places"][0]["lat"], 25.0);
+    assert_eq!(top["places"][0]["lng"], 121.5);
+
+    assert_eq!(top["total"], 10);
+    assert_eq!(top["hasMore"], true);
+    let more = picks(&db, "page=1").await;
+    assert_eq!(ids(&more), [10]);
+    assert_eq!(more["places"][0]["authorCount"], 4);
+    assert_eq!(more["hasMore"], false);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_companion_view_ranks_by_lift(db: PgPool) {
+    seed(&db).await;
+    // The highest lift, but of four authors only.
+    place(&db, 10, "Four parents", "관광명소", 121.5).await;
+    for i in 0..4 {
+        article(&db, &format!("p{i}"), Some(PARENTS), &["타이베이"], &[10]).await;
+    }
+
+    let parents = picks(&db, "view=parents").await;
+    assert_eq!(ids(&parents), [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(parents["view"]["authorCount"], 30);
+    let first = &parents["places"][0];
+    let with = &first["companions"][0];
+    assert_eq!(with["companion"], "parents");
+    assert_eq!(with["authorCount"], 10);
+    assert_eq!(with["lift"], 2.0);
+    assert_eq!(
+        parents["places"][7]["companions"][0]["lift"], 1.33,
+        "(10/30) / (15/60)"
+    );
+    // Too few friends to say anything.
+    assert_eq!(first["companions"][3]["companion"], "friends");
+    assert_eq!(first["companions"][3]["lift"], Value::Null);
+
+    // What did not pass comes later, the most authors first.
+    assert_eq!(ids(&picks(&db, "view=parents&page=1").await), [9, 10]);
+
+    // People with a companion that has no view are in what a lift compares with.
+    for i in 0..60 {
+        article(&db, &format!("g{i}"), Some("단체"), &["타이베이"], &[50]).await;
+    }
+    let parents = picks(&db, "view=parents").await;
+    assert_eq!(parents["places"][0]["companions"][0]["lift"], 4.0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_reason_is_from_the_view_if_it_can(db: PgPool) {
+    seed(&db).await;
+    let top = picks(&db, "").await;
+    let reason = &find(&top, 6)["reason"];
+    assert!(reason["text"].as_str().unwrap().starts_with('f'));
+    assert_eq!(reason["companions"][0], "friends");
+    assert!(reason["articleId"].is_i64());
+    assert!(reason["sourceUrl"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://"));
+
+    let parents = picks(&db, "view=parents").await;
+    let reason = &find(&parents, 6)["reason"];
+    assert!(reason["text"].as_str().unwrap().starts_with('p'));
+    assert_eq!(reason["companions"][0], "parents");
+
+    // Without any reason a place is not chosen, but it is still there.
+    run(
+        &db,
+        "UPDATE tb_mentioned_place SET review_context = NULL WHERE place_id = 9",
+    )
+    .await;
+    assert!(!ids(&picks(&db, "").await).contains(&9));
+    let more = picks(&db, "page=1").await;
+    assert_eq!(ids(&more), [9]);
+    assert_eq!(more["places"][0]["reason"], Value::Null);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn views_with_too_little_data_are_closed(db: PgPool) {
+    seed(&db).await;
+    // Seven places are one too few for a city.
+    for i in 0..6 {
+        let author = format!("s{i}");
+        article(&db, &author, None, &["서울"], &[1, 2, 3, 4, 5, 6, 7]).await;
+    }
+
+    let cities = get(&db, "/v1/cities").await;
+    assert_eq!(cities.as_array().unwrap().len(), 1);
+    let city = &cities[0];
+    assert_eq!(city["city"], "타이베이");
+    assert_eq!(city["country"], "대만");
+    assert_eq!(city["articleCount"], 60);
+    assert_eq!(city["authorCount"], 60);
+    assert_eq!(city["placeCount"], 9);
+    let views: Vec<_> = city["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            (
+                v["view"].as_str().unwrap(),
+                v["open"].as_bool().unwrap(),
+                v["closedReason"]["code"].as_str(),
+            )
+        })
+        .collect();
+    let few_authors = Some("NOT_ENOUGH_AUTHORS");
+    assert_eq!(
+        views,
+        [
+            ("top", true, None),
+            ("first", true, None),
+            ("parents", true, None),
+            ("kids", false, few_authors),
+            ("couple", false, few_authors),
+            ("friends", false, Some("NOT_ENOUGH_PLACES")),
+            ("solo", false, few_authors),
+            ("repeat", false, Some("NO_DATA")),
+        ]
+    );
+
+    for query in ["view=friends", "view=friends&page=1", "view=repeat"] {
+        let closed = picks(&db, query).await;
+        assert_eq!(closed["view"]["open"], false, "{query}");
+        assert!(closed["view"]["closedReason"]["message"].is_string());
+        assert_eq!(ids(&closed), [0; 0]);
+        assert_eq!(closed["hasMore"], false);
+    }
+    let seoul = get(&db, "/v1/cities/서울/picks").await;
+    assert_eq!(seoul["view"]["closedReason"]["code"], "NOT_ENOUGH_PLACES");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn first_visit_has_sights_and_a_few_places_to_eat(db: PgPool) {
+    seed(&db).await;
+    for (id, category) in [
+        (20, "식당"),
+        (21, "카페"),
+        (22, "식당"),
+        (23, "식당"),
+        (24, "쇼핑몰"),
+    ] {
+        place(&db, id, &format!("Stop {id}"), category, 121.5).await;
+        // 11, 10, 9, 8 and 7 authors.
+        for i in 0..31 - id {
+            article(&db, &format!("p{i}"), None, &["타이베이"], &[id]).await;
+        }
+    }
+    assert_eq!(
+        ids(&picks(&db, "view=first").await),
+        [9, 6, 7, 8, 5, 4, 3, 2, 20, 1, 21, 22]
+    );
+    assert_eq!(ids(&picks(&db, "view=first&page=1").await), [23, 24]);
+
+    // 5% of 340 people is 17: more than any of these places has.
+    for i in 0..280 {
+        article(&db, &format!("x{i}"), None, &["타이베이"], &[50]).await;
+    }
+    let first = picks(&db, "view=first").await;
+    assert_eq!(first["view"]["open"], false);
+    assert_eq!(first["view"]["placeCount"], 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_merged_place_is_one_place_and_its_authors_count_once(db: PgPool) {
+    seed(&db).await;
+    place(&db, 10, "Tower", "관광명소", 121.5).await;
+    place(&db, 11, "Old Tower", "관광명소", 121.5).await;
+    for i in 0..4 {
+        article(&db, &format!("p{i}"), Some(PARENTS), &["타이베이"], &[10]).await;
+    }
+    // Three of the same people, and one more.
+    for i in 1..5 {
+        article(&db, &format!("p{i}"), Some(PARENTS), &["타이베이"], &[11]).await;
+    }
+    run(
+        &db,
+        "INSERT INTO tb_place_alias (place_id, name, source) VALUES
+             (10, 'Big Tower', 'operator'), (11, 'OLD-TOWER', 'operator'),
+             (11, 'Former Tower', 'operator')",
+    )
+    .await;
+    assert_eq!(ids(&picks(&db, "page=1").await), [10, 11]);
+
+    run(&db, "INSERT INTO tb_place_redirect VALUES (11, 10)").await;
+
+    let top = picks(&db, "").await;
+    assert_eq!(ids(&top), [9, 6, 7, 8, 5, 4, 3, 2, 1, 10]);
+    assert_eq!(top["total"], 10);
+    let tower = find(&top, 10);
+    assert_eq!(tower["name"], "Tower");
+    assert_eq!(tower["authorCount"], 5);
+    assert_eq!(tower["companions"][0]["authorCount"], 5);
+
+    let detail = get(&db, "/v1/places/10").await;
+    assert_eq!(get(&db, "/v1/places/11").await, detail);
+    assert_eq!(detail["id"], 10);
+    assert_eq!(detail["name"], "Tower");
+    assert_eq!(
+        detail["aliases"],
+        serde_json::json!(["Old Tower", "Big Tower", "Former Tower"])
+    );
+    assert_eq!(detail["authorCount"], 5);
+    assert_eq!(detail["inCity"]["city"], "타이베이");
+    assert_eq!(detail["inCity"]["authorCount"], 5);
+    assert_eq!(detail["inCity"]["companions"], tower["companions"]);
+    assert_eq!(detail["reasons"].as_array().unwrap().len(), 8);
+    assert_eq!(detail["articles"].as_array().unwrap().len(), 8);
+    assert_eq!(detail["themes"][0]["name"], "관광/명소");
+    assert_eq!(detail["themes"][0]["score"], 3);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_chain_has_one_branch_in_the_list(db: PgPool) {
+    seed(&db).await;
+    place(&db, 10, "돈키호테 A점", "쇼핑몰", 121.5).await;
+    place(&db, 11, "메가 돈키호테 B점", "쇼핑몰", 121.5).await;
+    for i in 0..7 {
+        let places: &[i32] = if i < 6 { &[10, 11] } else { &[11] };
+        article(&db, &format!("p{i}"), None, &["타이베이"], places).await;
+    }
+    let top = ids(&picks(&db, "").await);
+    assert!(top.contains(&11) && !top.contains(&10), "{top:?}");
+    assert_eq!(ids(&picks(&db, "page=1").await), [10]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pages_are_stable_and_complete(db: PgPool) {
+    seed(&db).await;
+    let others: Vec<i32> = (100..145).collect();
+    for id in &others {
+        place(&db, *id, &format!("Place {id}"), "기타", 121.5).await;
+    }
+    // All with one author: only the order of the IDs tells them apart.
+    article(&db, "p0", None, &["타이베이"], &others).await;
+
+    let mut seen = ids(&picks(&db, "").await);
+    for (page, size) in [(1, 20), (2, 20), (3, 5)] {
+        let uri = format!("page={page}&pageSize=20");
+        let body = picks(&db, &uri).await;
+        assert_eq!(body, picks(&db, &uri).await);
+        assert_eq!(ids(&body).len(), size);
+        assert_eq!(body["hasMore"], page < 3);
+        assert_eq!(body["total"], 54);
+        seen.extend(ids(&body));
+    }
+    let expected: Vec<i64> = [9, 6, 7, 8, 5, 4, 3, 2, 1]
+        .into_iter()
+        .chain(100..145)
+        .collect();
+    assert_eq!(seen, expected);
+    assert_eq!(ids(&picks(&db, "page=4").await), [0; 0]);
+    assert_eq!(ids(&picks(&db, "page=9223372036854775807").await), [0; 0]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn themes_filter_places(db: PgPool) {
+    seed(&db).await;
+    run(
+        &db,
+        "INSERT INTO tb_theme (id, name) VALUES (1, '식도락'), (2, '야경/도시')",
+    )
+    .await;
+    place(&db, 20, "Noodles", "식당", 121.5).await;
+    place(&db, 21, "Temple", "관광명소", 121.5).await;
+    for i in 0..5 {
+        article(&db, &format!("p{i}"), None, &["타이베이"], &[20]).await;
+    }
+    let food_trip = article(&db, "p9", None, &["타이베이"], &[21]).await;
+    let theme = |article: i64, theme: i32| {
+        format!("INSERT INTO tb_theme_meta (article_id, theme_id) VALUES ({article}, {theme})")
+    };
+    run(&db, &theme(food_trip, 1)).await;
+    // Half of the articles of place 1 are about the night.
+    run(
+        &db,
+        "INSERT INTO tb_theme_meta (article_id, theme_id)
+         SELECT article_id, 2 FROM tb_mentioned_place WHERE place_id = 1 ORDER BY id LIMIT 5",
+    )
+    .await;
+
+    // One article about food does not make a temple a place to eat: it only comes later.
+    let food = picks(&db, "themes=식도락").await;
+    assert_eq!(ids(&food), [20]);
+    assert_eq!(food["view"]["open"], true);
+    assert_eq!(food["total"], 2);
+    assert_eq!(ids(&picks(&db, "themes=식도락&page=1").await), [21]);
+
+    // Any of the themes is enough, but place 1 has both and goes first.
+    let both = ids(&picks(&db, "themes=관광/명소,야경/도시").await);
+    assert_eq!(both, [1, 9, 6, 7, 8, 5, 4, 3, 2]);
+
+    let detail = get(&db, "/v1/places/1").await;
+    assert_eq!(detail["themes"][1]["name"], "야경/도시");
+    assert_eq!(detail["themes"][1]["score"], 2);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn routes_keep_the_order_and_mark_unlinked_places(db: PgPool) {
+    seed(&db).await;
+    run(&db, "DELETE FROM tb_article_metadata").await;
+    run(
+        &db,
+        "INSERT INTO tb_theme (id, name) VALUES (1, '식도락'), (2, '쇼핑')",
+    )
+    .await;
+    let parents = article(&db, "p1", Some(PARENTS), &["타이베이"], &[3, 4, 1, 2, 5]).await;
+    let friends = article(&db, "f1", Some(FRIENDS), &["타이페이"], &[1, 2, 3]).await;
+    article(&db, "p2", Some(PARENTS), &["타이베이"], &[1, 2]).await;
+    article(&db, "p3", Some(PARENTS), &["가오슝"], &[1, 2, 3]).await;
+    let spot = article(&db, "p4", Some(PARENTS), &["타이베이"], &[1, 2, 3]).await;
+    run(
+        &db,
+        &format!("UPDATE tb_article_metadata SET post_type = 'spot' WHERE id = {spot}"),
+    )
+    .await;
+    run(
+        &db,
+        &format!("INSERT INTO tb_theme_meta VALUES (1, {parents}), (2, {parents}), (1, {friends})"),
+    )
+    .await;
+    run(
+        &db,
+        &format!(
+            "UPDATE tb_mentioned_place SET place_id = NULL
+             WHERE article_id = {parents} AND place_id = 4"
+        ),
+    )
+    .await;
+    // Places 1 and 2 follow each other: merged, they are one stop.
+    run(&db, "INSERT INTO tb_place_redirect VALUES (2, 1)").await;
+
+    let routes = |query: &'static str| {
+        let db = db.clone();
+        async move { get(&db, &format!("/v1/cities/타이베이/routes?{query}")).await }
+    };
+    let articles = |body: &Value| -> Vec<i64> {
+        let routes = body["routes"].as_array().unwrap().iter();
+        routes.map(|r| r["articleId"].as_i64().unwrap()).collect()
+    };
+    // The article of the friends has two places left after the merge.
+    let all = routes("").await;
+    assert_eq!(articles(&all), [parents]);
+    assert_eq!(all["total"], 1);
+    let route = &all["routes"][0];
+    assert_eq!(route["companions"][0], "parents");
+    let stops: Vec<_> = route["stops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["sequence"].as_i64().unwrap(), s["place"]["id"].as_i64()))
+        .collect();
+    assert_eq!(stops, [(1, Some(3)), (2, None), (3, Some(1)), (5, Some(5))]);
+    assert_eq!(route["stops"][1]["place"], Value::Null);
+    assert_eq!(route["stops"][1]["reviewContext"], "p1 at 4");
+
+    run(&db, "DELETE FROM tb_place_redirect").await;
+    assert_eq!(articles(&routes("").await), [friends, parents]);
+    assert_eq!(articles(&routes("companion=parents").await), [parents]);
+    assert_eq!(articles(&routes("themes=식도락").await), [friends, parents]);
+    assert_eq!(articles(&routes("themes=식도락,쇼핑").await), [parents]);
+    let second = routes("page=1&pageSize=1").await;
+    assert_eq!(articles(&second), [parents]);
+    assert_eq!(second["hasMore"], false);
+    let after = routes("page=5").await;
+    assert_eq!(articles(&after), [0; 0]);
+    assert_eq!(after["total"], 2);
+    let none = routes("companion=solo").await;
+    assert_eq!(none["total"], 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn unknown_names_are_errors(db: PgPool) {
+    seed(&db).await;
+    for (uri, expected) in [
+        ("/v1/cities/아틀란티스/picks", StatusCode::NOT_FOUND),
+        ("/v1/cities/아틀란티스/routes", StatusCode::NOT_FOUND),
+        ("/v1/places/999", StatusCode::NOT_FOUND),
+        ("/v1/cities/타이페이/picks", StatusCode::OK),
+        (
+            "/v1/cities/타이베이/picks?view=aliens",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/v1/cities/타이베이/picks?themes=식도락,기타",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/v1/cities/타이베이/routes?companion=repeat",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(status(&db, uri).await, expected, "{uri}");
+    }
+    assert_eq!(get(&db, "/v1/places/50").await["name"], "Hotel");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_empty_database_has_no_cities(db: PgPool) {
+    assert_eq!(get(&db, "/v1/cities").await, serde_json::json!([]));
+}

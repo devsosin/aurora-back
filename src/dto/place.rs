@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
+use crate::dto::city::{CompanionStat, PlaceReason};
+
 #[derive(Debug, Deserialize)]
 pub struct MapPlacesRequest {
     pub bounds: MapBounds,
@@ -66,4 +68,51 @@ pub struct PlaceSearchItem {
     pub lng: f64,
     /// The other name that matched. None when the current name did
     pub matched_alias: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceDetailResponse {
+    /// The kept place, also when the ID of a merged one was asked for
+    pub id: i32,
+    pub name: String,
+    /// Other names, former ones and those of merged places included
+    pub aliases: Vec<String>,
+    pub category: String,
+    pub lat: f64,
+    pub lng: f64,
+    pub themes: Vec<PlaceTheme>,
+    /// People who wrote about the place, in any article
+    pub author_count: i64,
+    /// The numbers of the city lists. None for a place outside of a city, like a day trip
+    pub in_city: Option<PlaceInCity>,
+    /// Those of the best articles first
+    pub reasons: Vec<PlaceReason>,
+    pub articles: Vec<PlaceArticle>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlaceTheme {
+    pub name: String,
+    /// 2 or more: the place is surely one of this theme
+    pub score: i16,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceInCity {
+    pub city: String,
+    /// Of articles about this city only
+    pub author_count: i64,
+    pub companions: Vec<CompanionStat>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceArticle {
+    pub id: i64,
+    pub title: String,
+    pub source_url: String,
+    pub thumbnail: Option<String>,
+    pub companions: Vec<String>,
 }

@@ -1,0 +1,151 @@
+use serde::{Deserialize, Serialize};
+
+// ── Request DTOs ──────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CityPicksQuery {
+    /// top (default) | first | parents | kids | couple | friends | solo | repeat
+    pub view: Option<String>,
+    /// Comma-separated theme names: places of any of them, those of the most themes first
+    pub themes: Option<String>,
+    /// 0 (default) = the chosen list, 1 and up = the other places of the city
+    pub page: Option<i64>,
+    /// Size of the pages after the chosen list
+    pub page_size: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CityRoutesQuery {
+    /// parents | kids | couple | friends | solo
+    pub companion: Option<String>,
+    /// Comma-separated theme names: articles that have all of them
+    pub themes: Option<String>,
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+}
+
+// ── Response DTOs ─────────────────────────────────────────────────────────────
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CityOverviewItem {
+    pub city: String,
+    pub country: Option<String>,
+    /// The middle of the places its articles visit
+    pub lat: f64,
+    pub lng: f64,
+    pub article_count: i64,
+    pub author_count: i64,
+    pub place_count: usize,
+    pub views: Vec<ViewStatus>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewStatus {
+    pub view: &'static str,
+    pub open: bool,
+    /// None when the view is open
+    pub closed_reason: Option<ClosedReason>,
+    /// Authors whose articles the view is made from
+    pub author_count: i64,
+    /// Places that pass the rules of the view, also when it is closed
+    pub place_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosedReason {
+    /// NO_DATA | NOT_ENOUGH_AUTHORS | NOT_ENOUGH_PLACES
+    pub code: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CityPicksResponse {
+    pub city: String,
+    pub view: ViewStatus,
+    pub places: Vec<CityPlaceItem>,
+    pub has_more: bool,
+    /// Places on all pages
+    pub total: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CityPlaceItem {
+    pub id: i32,
+    pub name: String,
+    pub category: String,
+    pub lat: f64,
+    pub lng: f64,
+    pub author_count: i64,
+    /// Always there in the chosen list
+    pub reason: Option<PlaceReason>,
+    pub companions: Vec<CompanionStat>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceReason {
+    pub text: String,
+    pub article_id: i64,
+    pub source_url: String,
+    /// Who the author went with, if the article says so
+    pub companions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionStat {
+    pub companion: &'static str,
+    pub author_count: i64,
+    /// How much more often these authors name the place than all who say who they went with.
+    /// None when too few of them do to tell it from chance
+    pub lift: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CityRoutesResponse {
+    pub city: String,
+    pub routes: Vec<CityRouteItem>,
+    pub has_more: bool,
+    pub total: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CityRouteItem {
+    pub article_id: i64,
+    pub title: String,
+    pub source_url: String,
+    pub thumbnail: Option<String>,
+    pub companions: Vec<String>,
+    pub duration: Option<String>,
+    pub themes: Vec<String>,
+    /// In the order of the article
+    pub stops: Vec<RouteStop>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteStop {
+    pub sequence: i32,
+    /// None when the article's place is not known: only its text is left
+    pub place: Option<StopPlace>,
+    pub review_context: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopPlace {
+    pub id: i32,
+    pub name: String,
+    pub category: String,
+    pub lat: f64,
+    pub lng: f64,
+}

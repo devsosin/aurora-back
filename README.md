@@ -40,24 +40,21 @@ FRONTEND_REDIRECT_URL=https://aurora.sosin.biz/auth/callback
 
 The Rust version is pinned in `rust-toolchain.toml` (sqlx 0.7.4 does not compile on newer ones).
 
-Tests need a PostGIS database. Each test creates its own database and applies `migrations/`, so the user needs the `CREATEDB` privilege. Never point it at a real database.
+`scripts/verify.sh` runs the local checks. It needs Docker and cargo.
 
-```bash
-docker run -d --name aurora-test-db -e POSTGRES_PASSWORD=postgres -p 5433:5432 postgis/postgis:16-3.4
-export DATABASE_URL=postgres://postgres:postgres@localhost:5433/postgres
+| When | Command | Runs |
+|---|---|---|
+| Each PR | `scripts/verify.sh --quick` | fmt, clippy, the tests that the change touches compared with `origin/main` (`VERIFY_BASE` overrides). Nothing if no code changed |
+| Before a merge, and for any migration | `scripts/verify.sh` | fmt, clippy, all tests, image build, `scripts/smoke-image.sh` |
 
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-```
+It stops at the first failure, prints the command that repeats that step (`--only <step>`) and ends with a summary to paste into the PR.
+
+The tests get their own PostGIS container, removed at the end. A `DATABASE_URL` from your shell or `.env` is not used.
+
+To call `cargo test` yourself, set `DATABASE_URL` to a PostGIS database whose user has the `CREATEDB` privilege: each test creates its own database and applies `migrations/`. Never point it at a real database.
 
 ## Deployment
 
 Images are built by CI and published to `ghcr.io/devsosin/aurora-back`. Deploying and going back: [DEPLOY.md](DEPLOY.md).
 
-Check the image locally:
-
-```bash
-docker build -t aurora-back .
-scripts/smoke-image.sh aurora-back
-```
+Check the image locally: `scripts/verify.sh --only image`.

@@ -419,27 +419,31 @@ pub async fn search_places(
             "검색어는 1~{MAX_NAME_CHARS}자여야 합니다."
         )));
     }
+    // A name without brackets has one key, all of it, so the keys are made only for the others.
+    // Normalized words have no `%`, `_` or `\`, so they need no escaping for LIKE.
     let rows = sqlx::query_as::<_, PlaceSearchItem>(
         r#"
-        WITH word AS MATERIALIZED (
-            SELECT array_agg(w) AS words FROM (
-                SELECT place_name_norm(w) AS w FROM regexp_split_to_table($1, '\s+') AS w
-            ) AS s WHERE w <> ''
+        WITH query AS MATERIALIZED (
+            SELECT place_name_norm($1) AS whole, (
+                SELECT array_agg('%' || w || '%') FROM (
+                    SELECT place_name_norm(w) AS w FROM regexp_split_to_table($1, '\s+') AS w
+                ) AS s WHERE w <> ''
+            ) AS words
         ), named AS (
-            SELECT id AS place_id, name, FALSE AS is_alias FROM tb_place
+            SELECT id AS place_id, name, name_norm AS norm, FALSE AS is_alias FROM tb_place
             UNION ALL
-            SELECT place_id, name, TRUE FROM tb_place_alias
-        ), normed AS MATERIALIZED (
-            SELECT place_id, name, is_alias, place_name_norm(name) AS norm FROM named
+            SELECT place_id, name, name_norm, TRUE FROM tb_place_alias
         ), hit AS (
             SELECT COALESCE(r.new_place_id, n.place_id) AS id, n.name,
                 n.is_alias OR r.new_place_id IS NOT NULL AS is_alias,
-                CASE WHEN place_name_keys(n.name) @> ARRAY[place_name_norm($1)] THEN 0
-                     WHEN starts_with(n.norm, place_name_norm($1)) THEN 1
+                CASE WHEN n.norm = q.whole
+                          OR (n.name ~ '[(（\[]' AND place_name_keys(n.name) @> ARRAY[q.whole]) THEN 0
+                     WHEN starts_with(n.norm, q.whole) THEN 1
                      ELSE 2 END AS rank
-            FROM normed n
+            FROM named n
+            CROSS JOIN query q
             LEFT JOIN tb_place_redirect r ON r.old_place_id = n.place_id
-            WHERE (SELECT bool_and(strpos(n.norm, w) > 0) FROM word, unnest(words) AS w)
+            WHERE n.norm LIKE ALL ((SELECT words FROM query)::text[])
         ), best AS (
             SELECT DISTINCT ON (id) id, name, is_alias, rank
             FROM hit ORDER BY id, rank, is_alias, name

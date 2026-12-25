@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
 
 #[derive(Debug, Deserialize)]
 pub struct MapPlacesRequest {
@@ -45,4 +46,24 @@ pub struct PaginationQuery {
     pub page: Option<i64>,
     #[serde(rename = "pageSize")]
     pub page_size: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchPlacesQuery {
+    /// Part of a current or other name of the place
+    pub name: String,
+    /// A city as the articles spell it: keeps places that an article about it visits
+    pub city: Option<String>,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceSearchItem {
+    pub id: i32,
+    pub name: String,
+    pub category: String,
+    pub lat: f64,
+    pub lng: f64,
+    /// The other name that matched. None when the current name did
+    pub matched_alias: Option<String>,
 }

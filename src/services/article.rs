@@ -7,6 +7,7 @@ use crate::{
         PlaceTimelineItem, RoutePoint, SearchArticlesRequest, SearchArticlesResponse,
     },
     error::{AppError, AppResult},
+    services::place,
 };
 
 const DEFAULT_PAGE_SIZE: i64 = 10;
@@ -44,6 +45,8 @@ struct ArticleDetailRow {
 #[derive(Debug, FromRow)]
 struct PlaceTimelineRow {
     sequence: Option<i32>,
+    /// The linked place. It differs from `place_id` when that place was merged.
+    stored_place_id: i32,
     place_id: i32,
     name: String,
     lat: f64,
@@ -63,6 +66,8 @@ struct ThemeRow {
 #[derive(Debug, FromRow)]
 struct RouteRow {
     sequence: Option<i32>,
+    /// The linked place. It differs from `place_id` when that place was merged.
+    stored_place_id: i32,
     place_id: i32,
     lat: f64,
     lng: f64,
@@ -97,6 +102,12 @@ pub async fn search_articles(
     let best_season = filters.and_then(|f| f.best_season.as_deref());
     let keyword = filters.and_then(|f| f.keyword.as_deref());
 
+    // An article is also found by any name of a place it visits, whatever its text calls it.
+    let named_places = match keyword {
+        Some(keyword) => place::ids_named(db, keyword).await?,
+        None => Vec::new(),
+    };
+
     let themes: Option<Vec<String>> = filters
         .and_then(|f| f.themes.as_ref())
         .filter(|t| !t.is_empty())
@@ -108,7 +119,8 @@ pub async fn search_articles(
             a.id, a.thumbnail, a.title, a.summary, a.quality, a.keywords
         FROM tb_article_metadata a
         INNER JOIN tb_mentioned_place mp ON mp.article_id = a.id
-        INNER JOIN tb_place p ON p.id = mp.place_id
+        LEFT JOIN tb_place_redirect r ON r.old_place_id = mp.place_id
+        INNER JOIN tb_place p ON p.id = COALESCE(r.new_place_id, mp.place_id)
         WHERE
             ($1::double precision IS NULL
                 OR p.geom && ST_MakeEnvelope($1, $2, $3, $4, 4326))
@@ -120,8 +132,12 @@ pub async fn search_articles(
             AND ($10::text IS NULL OR a.duration = $10)
             AND ($11::text IS NULL OR a.budget_level = $11)
             AND ($12::text IS NULL OR a.best_season = $12)
-            AND ($13::text IS NULL
-                OR a.search_vector @@ plainto_tsquery('simple', $13))
+            AND ($13::text IS NULL OR a.id IN (
+                SELECT id FROM tb_article_metadata
+                WHERE search_vector @@ plainto_tsquery('simple', $13)
+                UNION
+                SELECT article_id FROM tb_mentioned_place WHERE place_id = ANY($17)
+            ))
             AND (
                 $14::text[] IS NULL
                 OR (
@@ -152,6 +168,7 @@ pub async fn search_articles(
     .bind(themes.clone())
     .bind(page_size)
     .bind(offset)
+    .bind(&named_places)
     .fetch_all(db)
     .await
     .context("아티클 검색 중 오류가 발생했습니다.")?;
@@ -161,7 +178,8 @@ pub async fn search_articles(
         SELECT COUNT(DISTINCT a.id)
         FROM tb_article_metadata a
         INNER JOIN tb_mentioned_place mp ON mp.article_id = a.id
-        INNER JOIN tb_place p ON p.id = mp.place_id
+        LEFT JOIN tb_place_redirect r ON r.old_place_id = mp.place_id
+        INNER JOIN tb_place p ON p.id = COALESCE(r.new_place_id, mp.place_id)
         WHERE
             ($1::double precision IS NULL
                 OR p.geom && ST_MakeEnvelope($1, $2, $3, $4, 4326))
@@ -173,8 +191,12 @@ pub async fn search_articles(
             AND ($10::text IS NULL OR a.duration = $10)
             AND ($11::text IS NULL OR a.budget_level = $11)
             AND ($12::text IS NULL OR a.best_season = $12)
-            AND ($13::text IS NULL
-                OR a.search_vector @@ plainto_tsquery('simple', $13))
+            AND ($13::text IS NULL OR a.id IN (
+                SELECT id FROM tb_article_metadata
+                WHERE search_vector @@ plainto_tsquery('simple', $13)
+                UNION
+                SELECT article_id FROM tb_mentioned_place WHERE place_id = ANY($15)
+            ))
             AND (
                 $14::text[] IS NULL
                 OR (
@@ -201,6 +223,7 @@ pub async fn search_articles(
     .bind(best_season)
     .bind(keyword)
     .bind(themes)
+    .bind(&named_places)
     .fetch_one(db)
     .await
     .context("아티클 총 개수 조회 중 오류가 발생했습니다.")?;
@@ -273,10 +296,11 @@ pub async fn get_article(db: &PgPool, id: i64) -> AppResult<ArticleSummaryRespon
     .context("아티클 조회 중 오류가 발생했습니다.")?
     .ok_or_else(|| AppError::NotFound(format!("아티클 {}을 찾을 수 없습니다.", id)))?;
 
-    let place_rows = sqlx::query_as::<_, PlaceTimelineRow>(
+    let mut place_rows = sqlx::query_as::<_, PlaceTimelineRow>(
         r#"
         SELECT
             mp.sequence,
+            mp.place_id  AS stored_place_id,
             p.id          AS place_id,
             p.name,
             ST_Y(p.geom)  AS lat,
@@ -287,7 +311,8 @@ pub async fn get_article(db: &PgPool, id: i64) -> AppResult<ArticleSummaryRespon
             p.google_name,
             mp.review_context
         FROM tb_mentioned_place mp
-        JOIN tb_place p ON p.id = mp.place_id
+        LEFT JOIN tb_place_redirect r ON r.old_place_id = mp.place_id
+        JOIN tb_place p ON p.id = COALESCE(r.new_place_id, mp.place_id)
         WHERE mp.article_id = $1
         ORDER BY mp.sequence ASC NULLS LAST
         "#,
@@ -296,6 +321,16 @@ pub async fn get_article(db: &PgPool, id: i64) -> AppResult<ArticleSummaryRespon
     .fetch_all(db)
     .await
     .context("장소 타임라인 조회 중 오류가 발생했습니다.")?;
+    place_rows.dedup_by(|next, kept| {
+        let repeats = repeats_merged(
+            (next.stored_place_id, next.place_id),
+            (&mut kept.stored_place_id, kept.place_id),
+        );
+        if repeats && kept.review_context.is_none() {
+            kept.review_context = next.review_context.take();
+        }
+        repeats
+    });
 
     let theme_rows = sqlx::query_as::<_, ThemeRow>(
         r#"
@@ -372,16 +407,18 @@ pub async fn get_article_route(db: &PgPool, article_id: i64) -> AppResult<Articl
         )));
     }
 
-    let rows = sqlx::query_as::<_, RouteRow>(
+    let mut rows = sqlx::query_as::<_, RouteRow>(
         r#"
         SELECT
             mp.sequence,
+            mp.place_id  AS stored_place_id,
             p.id   AS place_id,
             ST_Y(p.geom) AS lat,
             ST_X(p.geom) AS lng,
             p.name
         FROM tb_mentioned_place mp
-        JOIN tb_place p ON p.id = mp.place_id
+        LEFT JOIN tb_place_redirect r ON r.old_place_id = mp.place_id
+        JOIN tb_place p ON p.id = COALESCE(r.new_place_id, mp.place_id)
         WHERE mp.article_id = $1
         ORDER BY mp.sequence ASC NULLS LAST
         "#,
@@ -390,6 +427,12 @@ pub async fn get_article_route(db: &PgPool, article_id: i64) -> AppResult<Articl
     .fetch_all(db)
     .await
     .context("아티클 동선 조회 중 오류가 발생했습니다.")?;
+    rows.dedup_by(|next, kept| {
+        repeats_merged(
+            (next.stored_place_id, next.place_id),
+            (&mut kept.stored_place_id, kept.place_id),
+        )
+    });
 
     let route = rows
         .into_iter()
@@ -404,4 +447,15 @@ pub async fn get_article_route(db: &PgPool, article_id: i64) -> AppResult<Articl
         .collect();
 
     Ok(ArticleRouteResponse { article_id, route })
+}
+
+/// Whether two rows in a row show one place only because their places were merged. The same place
+/// linked twice is left as it is. `kept` then takes the ID of the row that goes, so the one after
+/// it is compared with its true neighbour.
+fn repeats_merged(next: (i32, i32), kept: (&mut i32, i32)) -> bool {
+    let repeats = next.1 == kept.1 && next.0 != *kept.0;
+    if repeats {
+        *kept.0 = next.0;
+    }
+    repeats
 }

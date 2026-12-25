@@ -223,7 +223,8 @@ struct PlaceRow {
     city_with: Vec<i64>,
     id: i32,
     name: String,
-    name_norm: String,
+    /// Only for places with enough authors to be chosen
+    name_norm: Option<String>,
     category: String,
     lat: f64,
     lng: f64,
@@ -262,9 +263,8 @@ impl PlaceRow {
     }
 
     fn chain(&self) -> Option<&'static str> {
-        CHAINS
-            .into_iter()
-            .find(|chain| self.name_norm.contains(chain))
+        let name = self.name_norm.as_deref()?;
+        CHAINS.into_iter().find(|chain| name.contains(chain))
     }
 }
 
@@ -282,7 +282,8 @@ fn shown_city(name: &str) -> &str {
 
 /// The places within reach of a city, or of every city with enough authors for a list. Counts
 /// articles about that city only, and people instead of articles, after merging places.
-/// Sorted by city, then by authors.
+/// Sorted by city, then by authors. Sorting by the rules of a language would take half of the time
+/// for all cities, hence "C".
 async fn place_rows(db: &PgPool, city: Option<&str>) -> AppResult<Vec<PlaceRow>> {
     let (spelled, shown) = spellings();
     let with = |table: &str| {
@@ -297,8 +298,8 @@ async fn place_rows(db: &PgPool, city: Option<&str>) -> AppResult<Vec<PlaceRow>>
     let sql = format!(
         r#"
         WITH article AS MATERIALIZED (
-            SELECT a.id, COALESCE(s.city, a.city[1]) AS city, a.country[1] AS country,
-                {AUTHOR_SQL} AS author, {COMPANIONS_SQL} AS who,
+            SELECT a.id, COALESCE(s.city, a.city[1]) COLLATE "C" AS city, a.country[1] AS country,
+                ({AUTHOR_SQL}) COLLATE "C" AS author, {COMPANIONS_SQL} AS who,
                 {COMPANION_KNOWN_SQL} AS known
             FROM tb_article_metadata a
             LEFT JOIN unnest($2::text[], $3::text[]) AS s(spelled, city) ON s.spelled = a.city[1]
@@ -339,7 +340,8 @@ async fn place_rows(db: &PgPool, city: Option<&str>) -> AppResult<Vec<PlaceRow>>
         )
         SELECT c.city, c.country, m.lat AS city_lat, m.lng AS city_lng,
             c.article_count, c.city_authors, c.city_known, c.city_with,
-            p.id, p.name, place_name_norm(p.name) AS name_norm, p.category,
+            p.id, p.name, p.category,
+            CASE WHEN s.authors >= $4 THEN place_name_norm(p.name) END AS name_norm,
             ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng,
             s.authors, s.known, s.with_whom AS "with", s.has_reason
         FROM stat s
@@ -734,9 +736,14 @@ pub async fn get_city_routes(
         return Err(unknown_city(city));
     }
 
+    // The articles of the city come first: Postgres would expect to look at the places of all
+    // articles, and compile the query for that.
     let matching = format!(
         r#"
-        SELECT * FROM (
+        WITH a AS MATERIALIZED (
+            SELECT * FROM tb_article_metadata
+            WHERE cardinality(city) = 1 AND city[1] = ANY($1) AND post_type = 'course'
+        ), route AS (
             SELECT a.id, a.title, a.link, a.thumbnail, {COMPANIONS_SQL} AS companions,
                 a.duration, a.quality,
                 ARRAY(
@@ -744,20 +751,21 @@ pub async fn get_city_routes(
                     FROM tb_theme_meta tm JOIN tb_theme t ON t.id = tm.theme_id
                     WHERE tm.article_id = a.id ORDER BY tm.score DESC NULLS LAST, t.id
                 ) AS themes
-            FROM tb_article_metadata a
-            WHERE cardinality(a.city) = 1 AND a.city[1] = ANY($1) AND a.post_type = 'course'
-              AND $4 <= (
-                  SELECT count(DISTINCT COALESCE(r.new_place_id, mp.place_id))
-                  FROM tb_mentioned_place mp
-                  LEFT JOIN tb_place_redirect r ON r.old_place_id = mp.place_id
-                  WHERE mp.article_id = a.id
-              )
-        ) AS route
-        WHERE ($2::text IS NULL OR $2 = ANY(companions)) AND themes @> $3
+            FROM a
+            WHERE $4 <= (
+                SELECT count(DISTINCT COALESCE(r.new_place_id, mp.place_id))
+                FROM tb_mentioned_place mp
+                LEFT JOIN tb_place_redirect r ON r.old_place_id = mp.place_id
+                WHERE mp.article_id = a.id
+            )
+        ), matching AS (
+            SELECT * FROM route
+            WHERE ($2::text IS NULL OR $2 = ANY(companions)) AND themes @> $3
+        )
         "#
     );
     let rows: Vec<RouteRow> = sqlx::query_as(&format!(
-        "{matching} ORDER BY quality DESC NULLS LAST, id LIMIT $5 OFFSET $6"
+        "{matching} SELECT * FROM matching ORDER BY quality DESC NULLS LAST, id LIMIT $5 OFFSET $6"
     ))
     .bind(&names)
     .bind(companion)
@@ -768,7 +776,7 @@ pub async fn get_city_routes(
     .fetch_all(db)
     .await
     .context("도시 동선 조회 중 오류가 발생했습니다.")?;
-    let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM ({matching}) AS matching"))
+    let total: i64 = sqlx::query_scalar(&format!("{matching} SELECT count(*) FROM matching"))
         .bind(&names)
         .bind(companion)
         .bind(&themes)

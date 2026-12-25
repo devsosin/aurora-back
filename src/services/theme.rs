@@ -30,7 +30,13 @@ pub const MIN_SCORE: i16 = 2;
 const CATEGORY_SCORE: i16 = 3;
 /// Two or more articles, at least half of them with the theme.
 const MOST_ARTICLES_SCORE: i16 = 2;
+/// The same for a theme that some category stands for. Most articles about a city are about food,
+/// so the articles alone would make every temple there a place to eat.
+const MOST_ARTICLES_OTHER_CATEGORY_SCORE: i16 = 1;
 const ONLY_ARTICLE_SCORE: i16 = 1;
+
+/// The themes that no category stands for: only articles can tell.
+const THEMES_WITHOUT_CATEGORY: [&str; 3] = ["자연/풍경", "야경/도시", "문화/역사"];
 
 fn of_category(category: &str) -> Option<&'static str> {
     match category {
@@ -111,8 +117,9 @@ pub async fn of_places(
     for row in &rows {
         let score = match row.articles {
             1 => ONLY_ARTICLE_SCORE,
-            _ if row.themed * 2 >= row.articles => MOST_ARTICLES_SCORE,
-            _ => continue,
+            _ if row.themed * 2 < row.articles => continue,
+            _ if THEMES_WITHOUT_CATEGORY.contains(&row.theme.as_str()) => MOST_ARTICLES_SCORE,
+            _ => MOST_ARTICLES_OTHER_CATEGORY_SCORE,
         };
         if let Some(of_place) = scores.get_mut(&row.place_id) {
             *of_place.entry(&row.theme).or_default() += score;

@@ -424,6 +424,14 @@ async fn themes_filter_places(db: PgPool) {
         format!("INSERT INTO tb_theme_meta (article_id, theme_id) VALUES ({article}, {theme})")
     };
     run(&db, &theme(food_trip, 1)).await;
+    // All articles of place 2, and most of the other sights, are about food. That does not make
+    // them places to eat: like the temple with its one article, they only come later.
+    run(
+        &db,
+        "INSERT INTO tb_theme_meta (article_id, theme_id)
+         SELECT article_id, 1 FROM tb_mentioned_place WHERE place_id = 2",
+    )
+    .await;
     // Half of the articles of place 1 are about the night.
     run(
         &db,
@@ -432,12 +440,12 @@ async fn themes_filter_places(db: PgPool) {
     )
     .await;
 
-    // One article about food does not make a temple a place to eat: it only comes later.
     let food = picks(&db, "themes=식도락").await;
     assert_eq!(ids(&food), [20]);
     assert_eq!(food["view"]["open"], true);
-    assert_eq!(food["total"], 2);
-    assert_eq!(ids(&picks(&db, "themes=식도락&page=1").await), [21]);
+    assert_eq!(food["total"], 11);
+    let later = ids(&picks(&db, "themes=식도락&page=1").await);
+    assert_eq!(later, [9, 6, 7, 8, 5, 4, 3, 2, 1, 21]);
 
     // Any of the themes is enough, but place 1 has both and goes first.
     let both = ids(&picks(&db, "themes=관광/명소,야경/도시").await);

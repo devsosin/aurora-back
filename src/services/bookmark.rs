@@ -14,6 +14,23 @@ use crate::{
 
 const MAX_PAGE_SIZE: i64 = 100;
 
+/// Which bookmarks `b` of user $1 a list shows, for type $2 and folder $3. `r` is the redirect of
+/// its place. Of bookmarks on places that were merged, only the newest is listed.
+const LISTED: &str = r#"
+    b.user_id = $1
+    AND ($2::text IS NULL OR b.bookmark_type = $2)
+    AND ($3::bigint IS NULL OR b.folder_id = $3)
+    AND NOT EXISTS (
+        SELECT 1 FROM tb_bookmark o
+        LEFT JOIN tb_place_redirect ro ON ro.old_place_id = o.place_id
+        WHERE o.user_id = $1
+          AND ($3::bigint IS NULL OR o.folder_id = $3)
+          AND o.place_id <> b.place_id
+          AND COALESCE(ro.new_place_id, o.place_id) = COALESCE(r.new_place_id, b.place_id)
+          AND (o.created_at, o.id) > (b.created_at, b.id)
+    )
+"#;
+
 #[derive(Debug, FromRow)]
 struct FolderRow {
     id: i64,
@@ -148,13 +165,13 @@ pub async fn list_bookmarks(
     let page_size = page_size.clamp(1, MAX_PAGE_SIZE);
     let offset = page.max(0) * page_size;
 
-    let rows = sqlx::query_as::<_, BookmarkWithDetailRow>(
+    let rows = sqlx::query_as::<_, BookmarkWithDetailRow>(&format!(
         r#"
         SELECT
             b.id,
             b.bookmark_type,
             b.article_id,
-            b.place_id,
+            p.id                 AS place_id,
             b.folder_id,
             b.created_at,
             a.thumbnail          AS article_thumbnail,
@@ -171,14 +188,13 @@ pub async fn list_bookmarks(
             p.formatted_address  AS place_formatted_address
         FROM tb_bookmark b
         LEFT JOIN tb_article_metadata a ON a.id = b.article_id
-        LEFT JOIN tb_place p ON p.id = b.place_id
-        WHERE b.user_id = $1
-          AND ($2::text IS NULL OR b.bookmark_type = $2)
-          AND ($3::bigint IS NULL OR b.folder_id = $3)
+        LEFT JOIN tb_place_redirect r ON r.old_place_id = b.place_id
+        LEFT JOIN tb_place p ON p.id = COALESCE(r.new_place_id, b.place_id)
+        WHERE {LISTED}
         ORDER BY b.created_at DESC
         LIMIT $4 OFFSET $5
         "#,
-    )
+    ))
     .bind(user_id)
     .bind(bookmark_type)
     .bind(folder_id)
@@ -188,15 +204,14 @@ pub async fn list_bookmarks(
     .await
     .context("북마크 목록 조회 중 오류가 발생했습니다.")?;
 
-    let total: i64 = sqlx::query_scalar(
+    let total: i64 = sqlx::query_scalar(&format!(
         r#"
         SELECT COUNT(*)
-        FROM tb_bookmark
-        WHERE user_id = $1
-          AND ($2::text IS NULL OR bookmark_type = $2)
-          AND ($3::bigint IS NULL OR folder_id = $3)
+        FROM tb_bookmark b
+        LEFT JOIN tb_place_redirect r ON r.old_place_id = b.place_id
+        WHERE {LISTED}
         "#,
-    )
+    ))
     .bind(user_id)
     .bind(bookmark_type)
     .bind(folder_id)
@@ -253,13 +268,30 @@ pub async fn list_bookmarks(
 }
 
 pub async fn delete_bookmark(db: &PgPool, user_id: i64, bookmark_id: i64) -> AppResult<()> {
-    let affected = sqlx::query("DELETE FROM tb_bookmark WHERE id = $1 AND user_id = $2")
-        .bind(bookmark_id)
-        .bind(user_id)
-        .execute(db)
-        .await
-        .context("북마크 삭제 중 오류가 발생했습니다.")?
-        .rows_affected();
+    // The list shows one bookmark for merged places: the ones it hides in that folder go with it,
+    // or the place would seem to come back.
+    let affected = sqlx::query(
+        r#"
+        DELETE FROM tb_bookmark b
+        USING tb_bookmark t
+        LEFT JOIN tb_place_redirect rt ON rt.old_place_id = t.place_id
+        WHERE t.id = $1 AND t.user_id = $2 AND b.user_id = $2
+          AND (b.id = t.id OR (
+              b.place_id <> t.place_id
+              AND b.folder_id IS NOT DISTINCT FROM t.folder_id
+              AND COALESCE(rt.new_place_id, t.place_id) = COALESCE(
+                  (SELECT new_place_id FROM tb_place_redirect WHERE old_place_id = b.place_id),
+                  b.place_id
+              )
+          ))
+        "#,
+    )
+    .bind(bookmark_id)
+    .bind(user_id)
+    .execute(db)
+    .await
+    .context("북마크 삭제 중 오류가 발생했습니다.")?
+    .rows_affected();
 
     if affected == 0 {
         return Err(AppError::NotFound(

@@ -2,7 +2,7 @@ use anyhow::Context;
 use sqlx::{FromRow, PgPool};
 
 use crate::{
-    dto::place::{MapPlacesRequest, PlaceMentionResponse, PlacePinResponse},
+    dto::place::{MapPlacesRequest, PlaceMentionResponse, PlacePinResponse, PlaceSearchItem},
     error::{AppError, AppResult},
 };
 
@@ -11,6 +11,10 @@ const MAX_PAGE_SIZE: i64 = 50;
 const CLUSTER_THRESHOLD: f64 = 2.0;
 /// Max individual pins returned when not clustering
 const MAX_INDIVIDUAL_PINS: i64 = 500;
+/// Max places returned by a name search
+const MAX_NAMED_PLACES: i64 = 20;
+/// Longest text a name search accepts, the size of `tb_place.name`
+const MAX_NAME_CHARS: usize = 255;
 /// Number of cluster cells along the longest axis
 const CLUSTER_CELLS: f64 = 15.0;
 
@@ -76,6 +80,7 @@ async fn get_individual_places(
         FROM tb_place
         WHERE geom && ST_MakeEnvelope($1, $2, $3, $4, 4326)
           AND ($5::text[] IS NULL OR category = ANY($5))
+          AND NOT EXISTS (SELECT 1 FROM tb_place_redirect r WHERE r.old_place_id = tb_place.id)
         ORDER BY id
         LIMIT $6
         "#,
@@ -93,8 +98,10 @@ async fn get_individual_places(
     let bookmarked_ids: std::collections::HashSet<i32> = if let Some(uid) = user_id {
         let place_ids: Vec<i32> = rows.iter().map(|r| r.id).collect();
         sqlx::query_scalar(
-            "SELECT place_id FROM tb_bookmark \
-             WHERE user_id = $1 AND place_id = ANY($2) AND bookmark_type = 'PLACE'",
+            "SELECT COALESCE(r.new_place_id, b.place_id) FROM tb_bookmark b \
+             LEFT JOIN tb_place_redirect r ON r.old_place_id = b.place_id \
+             WHERE b.user_id = $1 AND b.bookmark_type = 'PLACE' \
+               AND COALESCE(r.new_place_id, b.place_id) = ANY($2)",
         )
         .bind(uid)
         .bind(&place_ids)
@@ -142,6 +149,9 @@ async fn get_clustered_places(
             FROM tb_place
             WHERE geom && ST_MakeEnvelope($1, $2, $3, $4, 4326)
               AND ($5::text[] IS NULL OR category = ANY($5))
+              AND NOT EXISTS (
+                  SELECT 1 FROM tb_place_redirect r WHERE r.old_place_id = tb_place.id
+              )
         )
         SELECT
             CASE WHEN COUNT(*) = 1 THEN MIN(id)       END AS id,
@@ -214,12 +224,12 @@ pub async fn get_place_mentions(
             mp.sequence
         FROM tb_mentioned_place mp
         JOIN tb_article_metadata a ON a.id = mp.article_id
-        WHERE mp.place_id = $1
+        WHERE mp.place_id = ANY($1)
         ORDER BY a.quality DESC NULLS LAST
         LIMIT $2 OFFSET $3
         "#,
     )
-    .bind(place_id)
+    .bind(with_merged(db, &[place_id]).await?)
     .bind(page_size)
     .bind(offset)
     .fetch_all(db)
@@ -238,4 +248,106 @@ pub async fn get_place_mentions(
             sequence: r.sequence,
         })
         .collect())
+}
+
+/// The places called exactly `name`, now or by an alias, and every place merged with one of them.
+/// Spaces, punctuation and case do not count.
+pub async fn ids_named(db: &PgPool, name: &str) -> AppResult<Vec<i32>> {
+    let ids: Vec<i32> = sqlx::query_scalar(
+        "SELECT id FROM tb_place WHERE place_name_keys(name) @> ARRAY[place_name_norm($1)]
+         UNION
+         SELECT place_id FROM tb_place_alias
+         WHERE place_name_keys(name) @> ARRAY[place_name_norm($1)]",
+    )
+    .bind(name)
+    .fetch_all(db)
+    .await
+    .context("장소 이름 조회 중 오류가 발생했습니다.")?;
+    if ids.is_empty() {
+        return Ok(ids);
+    }
+    with_merged(db, &ids).await
+}
+
+/// The IDs that show as the same places as these: the kept places and all merged into them.
+async fn with_merged(db: &PgPool, ids: &[i32]) -> AppResult<Vec<i32>> {
+    sqlx::query_scalar(
+        "WITH kept AS (
+             SELECT COALESCE(r.new_place_id, i.id) AS id
+             FROM unnest($1::int[]) AS i(id)
+             LEFT JOIN tb_place_redirect r ON r.old_place_id = i.id
+         )
+         SELECT id FROM kept
+         UNION
+         SELECT r.old_place_id FROM tb_place_redirect r JOIN kept ON kept.id = r.new_place_id",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await
+    .context("합쳐진 장소 조회 중 오류가 발생했습니다.")
+    .map_err(Into::into)
+}
+
+/// Places with a name that has every word of `name` in it. The best match comes first, then the
+/// place with the most links.
+pub async fn search_places(
+    db: &PgPool,
+    name: &str,
+    city: Option<&str>,
+) -> AppResult<Vec<PlaceSearchItem>> {
+    if name.trim().is_empty() || name.chars().count() > MAX_NAME_CHARS {
+        return Err(AppError::Validation(format!(
+            "검색어는 1~{MAX_NAME_CHARS}자여야 합니다."
+        )));
+    }
+    let rows = sqlx::query_as::<_, PlaceSearchItem>(
+        r#"
+        WITH word AS MATERIALIZED (
+            SELECT array_agg(w) AS words FROM (
+                SELECT place_name_norm(w) AS w FROM regexp_split_to_table($1, '\s+') AS w
+            ) AS s WHERE w <> ''
+        ), named AS (
+            SELECT id AS place_id, name, FALSE AS is_alias FROM tb_place
+            UNION ALL
+            SELECT place_id, name, TRUE FROM tb_place_alias
+        ), normed AS MATERIALIZED (
+            SELECT place_id, name, is_alias, place_name_norm(name) AS norm FROM named
+        ), hit AS (
+            SELECT COALESCE(r.new_place_id, n.place_id) AS id, n.name,
+                n.is_alias OR r.new_place_id IS NOT NULL AS is_alias,
+                CASE WHEN place_name_keys(n.name) @> ARRAY[place_name_norm($1)] THEN 0
+                     WHEN starts_with(n.norm, place_name_norm($1)) THEN 1
+                     ELSE 2 END AS rank
+            FROM normed n
+            LEFT JOIN tb_place_redirect r ON r.old_place_id = n.place_id
+            WHERE (SELECT bool_and(strpos(n.norm, w) > 0) FROM word, unnest(words) AS w)
+        ), best AS (
+            SELECT DISTINCT ON (id) id, name, is_alias, rank
+            FROM hit ORDER BY id, rank, is_alias, name
+        )
+        SELECT p.id, p.name, p.category, ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng,
+            CASE WHEN b.is_alias THEN b.name END AS matched_alias
+        FROM best b
+        JOIN tb_place p ON p.id = b.id
+        CROSS JOIN LATERAL (
+            SELECT count(*) AS links, bool_or($2 = ANY(a.city)) AS in_city
+            FROM tb_mentioned_place mp
+            JOIN tb_article_metadata a ON a.id = mp.article_id
+            WHERE mp.place_id IN (
+                SELECT b.id UNION ALL
+                SELECT r.old_place_id FROM tb_place_redirect r WHERE r.new_place_id = b.id
+            )
+        ) AS m
+        WHERE $2::text IS NULL OR m.in_city
+        ORDER BY b.rank, m.links DESC, p.id
+        LIMIT $3
+        "#,
+    )
+    .bind(name)
+    .bind(city)
+    .bind(MAX_NAMED_PLACES)
+    .fetch_all(db)
+    .await
+    .context("장소 검색 중 오류가 발생했습니다.")?;
+    Ok(rows)
 }

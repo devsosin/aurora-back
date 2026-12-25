@@ -4,7 +4,10 @@ use axum::{
 };
 
 use crate::{
-    dto::place::{MapPlacesRequest, PaginationQuery, PlaceMentionResponse, PlacePinResponse},
+    dto::place::{
+        MapPlacesRequest, PaginationQuery, PlaceMentionResponse, PlacePinResponse, PlaceSearchItem,
+        SearchPlacesQuery,
+    },
     error::AppResult,
     middleware::auth::OptionalAuthUser,
     services, AppState,
@@ -30,4 +33,13 @@ pub async fn get_place_mentions(
 
     let mentions = services::place::get_place_mentions(&state.db, id, page, page_size).await?;
     Ok(Json(mentions))
+}
+
+pub async fn search_places(
+    State(state): State<AppState>,
+    Query(query): Query<SearchPlacesQuery>,
+) -> AppResult<Json<Vec<PlaceSearchItem>>> {
+    let places =
+        services::place::search_places(&state.db, &query.name, query.city.as_deref()).await?;
+    Ok(Json(places))
 }

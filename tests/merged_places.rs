@@ -224,6 +224,32 @@ async fn place_search_returns_the_kept_place_and_the_alias(db: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn place_search_ranks_whole_names_then_beginnings(db: PgPool) {
+    seed(&db).await;
+    sqlx::query(
+        "INSERT INTO tb_place (id, google_place_id, name, category, geom)
+         SELECT v.id, 'g' || v.id, v.name, '관광명소', ST_SetSRID(ST_MakePoint(135.5, 34.6), 4326)
+         FROM (VALUES (5, '통천각 앞 가게'), (6, '신 통천각'), (7, 'Ａ [통천각] B')) AS v(id, name)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let ids = |found: Vec<(i64, _)>| found.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    // 4 has the most links of the two whole names; 5 begins with it.
+    assert_eq!(ids(places(&db, "통천각", None).await), [4, 7, 5, 6]);
+    // A whole name without what is in brackets.
+    assert_eq!(ids(places(&db, "a b", None).await), [7]);
+    assert_eq!(ids(places(&db, "가게 통천", None).await), [5]);
+
+    // The stored name follows a rename.
+    sqlx::query("UPDATE tb_place SET name = 'New Name' WHERE id = 5")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(ids(places(&db, "newname", None).await), [5]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn place_search_needs_a_name(db: PgPool) {
     for name in [" ".to_owned(), "x".repeat(256)] {
         let uri = format!("/v1/places/search?name={}", encode(&name));
@@ -411,7 +437,7 @@ async fn the_tables_refuse_what_makes_no_sense(db: PgPool) {
 async fn migration_can_be_applied_again(db: PgPool) {
     seed(&db).await;
     merge(&db).await;
-    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 12")
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version IN (12, 13)")
         .execute(&db)
         .await
         .unwrap();

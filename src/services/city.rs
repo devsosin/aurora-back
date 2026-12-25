@@ -131,6 +131,12 @@ pub(crate) const COMPANIONS_SQL: &str = "CASE WHEN a.companion LIKE '%추정%' T
 /// Whether the article says who the author went with, also someone without a view: a group.
 const COMPANION_KNOWN_SQL: &str = "(a.companion IS NOT NULL AND a.companion !~ '추정|^(null)?$')";
 
+/// Which line about a place to show first, over the columns `companions`, `text`, `quality` and
+/// `mention_id`: of the companion in `$2` if asked, not one that advises against the place, then of
+/// the best article.
+pub(crate) const REASON_ORDER_SQL: &str = "($2::text IS NOT NULL AND $2 = ANY(companions)) DESC,
+    text ~ '비추천|추천하지', quality DESC NULLS LAST, mention_id";
+
 // ── Views ─────────────────────────────────────────────────────────────────────
 
 const COMPANIONS: [Companion; 5] = [
@@ -642,8 +648,7 @@ async fn reasons(
             LEFT JOIN tb_place_redirect r ON r.old_place_id = mp.place_id
             WHERE mp.place_id = ANY($1) AND btrim(mp.review_context) <> ''
         ) AS reason
-        ORDER BY place_id, ($2::text IS NOT NULL AND $2 = ANY(companions)) DESC,
-            text ~ '비추천|추천하지', quality DESC NULLS LAST, mention_id
+        ORDER BY place_id, {REASON_ORDER_SQL}
         "#
     ))
     .bind(place::with_merged(db, ids).await?)
@@ -704,11 +709,7 @@ pub async fn get_city_routes(
     query: CityRoutesQuery,
 ) -> AppResult<CityRoutesResponse> {
     let companion = query.companion.as_deref();
-    if let Some(key) = companion.filter(|key| COMPANIONS.iter().all(|c| c.key != *key)) {
-        return Err(AppError::Validation(format!(
-            "알 수 없는 동행입니다: {key}"
-        )));
-    }
+    check_companion(companion)?;
     let themes = theme::parse(query.themes.as_deref())?;
     let page = query.page.unwrap_or(0).max(0);
     let page_size = query
@@ -859,6 +860,16 @@ async fn stops(db: &PgPool, article_ids: &[i64]) -> AppResult<HashMap<i64, Vec<R
         });
     }
     Ok(stops)
+}
+
+/// An error for a companion that is none of `COMPANIONS`.
+pub(crate) fn check_companion(companion: Option<&str>) -> AppResult<()> {
+    match companion.filter(|key| COMPANIONS.iter().all(|c| c.key != *key)) {
+        Some(key) => Err(AppError::Validation(format!(
+            "알 수 없는 동행입니다: {key}"
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn unknown_city(city: &str) -> AppError {

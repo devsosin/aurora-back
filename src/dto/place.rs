@@ -51,6 +51,21 @@ pub struct PaginationQuery {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct PlaceQuery {
+    /// parents | kids | couple | friends | solo: reasons of articles with this companion first
+    pub companion: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceReasonsQuery {
+    /// As in `PlaceQuery`
+    pub companion: Option<String>,
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct SearchPlacesQuery {
     /// Part of a current or other name of the place
     pub name: String,
@@ -86,9 +101,31 @@ pub struct PlaceDetailResponse {
     pub author_count: i64,
     /// The numbers of the city lists. None for a place outside of a city, like a day trip
     pub in_city: Option<PlaceInCity>,
-    /// Those of the best articles first
+    /// The first page, in the order of the line that the city lists show
     pub reasons: Vec<PlaceReason>,
+    /// On all pages
+    pub reason_count: usize,
+    /// The first page, the best first
     pub articles: Vec<PlaceArticle>,
+    pub article_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceReasonsResponse {
+    pub reasons: Vec<PlaceReason>,
+    pub has_more: bool,
+    /// Reasons on all pages
+    pub total: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceArticlesResponse {
+    pub articles: Vec<PlaceArticle>,
+    pub has_more: bool,
+    /// Articles on all pages
+    pub total: usize,
 }
 
 #[derive(Debug, Serialize)]

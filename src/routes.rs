@@ -41,6 +41,14 @@ pub fn create_router(state: AppState) -> Router {
         .route("/v1/places/search", get(handlers::place::search_places))
         .route("/v1/places/:id", get(handlers::place::get_place))
         .route(
+            "/v1/places/:id/reasons",
+            get(handlers::place::get_place_reasons),
+        )
+        .route(
+            "/v1/places/:id/articles",
+            get(handlers::place::get_place_articles),
+        )
+        .route(
             "/v1/places/:id/mentions",
             get(handlers::place::get_place_mentions),
         )

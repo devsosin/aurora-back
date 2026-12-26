@@ -96,6 +96,8 @@ pub struct PlaceDetailResponse {
     pub category: String,
     pub lat: f64,
     pub lng: f64,
+    /// As in the city lists
+    pub line: Option<String>,
     pub themes: Vec<PlaceTheme>,
     /// People who wrote about the place, in any article
     pub author_count: i64,

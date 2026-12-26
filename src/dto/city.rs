@@ -109,6 +109,8 @@ pub struct CityPlaceItem {
     pub lat: f64,
     pub lng: f64,
     pub author_count: i64,
+    /// A line written for the place, from no single post. Most places have none
+    pub line: Option<String>,
     /// Always there in the chosen list
     pub reason: Option<PlaceReason>,
     pub companions: Vec<CompanionStat>,

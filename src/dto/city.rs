@@ -96,7 +96,7 @@ pub struct SeasonalPlaces {
     /// 봄 | 여름 | 가을 | 겨울
     pub when: &'static str,
     pub what: String,
-    /// The most authors first
+    /// The most people who say so first, then the most authors of the place
     pub places: Vec<CityPlaceItem>,
 }
 

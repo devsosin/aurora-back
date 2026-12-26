@@ -226,6 +226,24 @@ async fn the_top_view_lists_places_by_season(db: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn places_of_a_label_start_with_the_most_people_who_say_so(db: PgPool) {
+    seed(&db).await;
+    // 30 people name place 1 and two name 21 and 22, but three say that 22 is best in autumn.
+    label(&db, 1, 1, "가을", "단풍", &two_lines(1)).await;
+    label(&db, 2, 21, "가을", "단풍", &two_lines(21)).await;
+    let three = format!("{}, (2, NULL, 'ours')", two_lines(22));
+    label(&db, 3, 22, "가을", "단풍", &three).await;
+    let body = picks(&db, "").await;
+    assert_eq!(seasonal(&body), ["가을 단풍: 22 1 21"]);
+    let counts = |key: fn(&Value) -> &Value| -> Vec<&Value> {
+        let places = body["seasonal"][0]["places"].as_array().unwrap();
+        places.iter().map(key).collect()
+    };
+    assert_eq!(counts(|p| &p["seasons"][0]["authorCount"]), [3, 2, 2]);
+    assert_eq!(counts(|p| &p["authorCount"]), [2, 30, 2]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn a_merged_place_brings_its_labels(db: PgPool) {
     seed(&db).await;
     label(&db, 1, 2, "봄", "벚꽃", "(0, 2, NULL), (1, 102, NULL)").await;

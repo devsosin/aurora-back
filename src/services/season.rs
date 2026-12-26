@@ -26,7 +26,7 @@ pub struct Season {
     pub when: &'static str,
     pub what: String,
     line: String,
-    author_count: i64,
+    pub author_count: i64,
     reasons: Vec<PlaceReason>,
 }
 

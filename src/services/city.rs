@@ -445,7 +445,8 @@ type Match = (usize, i64);
 struct SeasonalGroup<'a> {
     when: &'static str,
     what: &'a str,
-    places: Vec<&'a PlaceRow>,
+    /// With the people who stand for the label there
+    places: Vec<(i64, &'a PlaceRow)>,
 }
 
 impl<'a> SeasonalGroup<'a> {
@@ -570,7 +571,8 @@ fn pass<'a>(
 }
 
 /// The labelled places of a city in the order of the year, the labels of the most places first.
-/// None when there are too few. `places` have the most authors first, and so has each group.
+/// None when there are too few. In a label, the places that the most people name for it come first,
+/// then those with the most authors: `places` is in that order.
 fn seasonal<'a>(
     places: &[&'a PlaceRow],
     seasons_of: &'a HashMap<i32, Vec<Season>>,
@@ -584,14 +586,18 @@ fn seasonal<'a>(
             let same =
                 |group: &&mut SeasonalGroup| group.when == season.when && group.what == season.what;
             match groups.iter_mut().find(same) {
-                Some(group) => group.places.push(place),
+                Some(group) => group.places.push((season.author_count, place)),
                 None => groups.push(SeasonalGroup {
                     when: season.when,
                     what: &season.what,
-                    places: vec![place],
+                    places: vec![(season.author_count, place)],
                 }),
             }
         }
+    }
+    for group in &mut groups {
+        let most_first = |(people, _): &(i64, &PlaceRow)| std::cmp::Reverse(*people);
+        group.places.sort_by_key(most_first);
     }
     groups.sort_by_key(SeasonalGroup::order);
     groups
@@ -757,7 +763,7 @@ pub async fn get_city_picks(
         }
         places.retain(|p| maybe[&p.id].0 > 0);
         for group in &mut seasonal {
-            group.places.retain(|p| sure[&p.id].0 > 0);
+            group.places.retain(|(_, p)| sure[&p.id].0 > 0);
         }
         seasonal.retain(|group| !group.places.is_empty());
         seasonal.sort_by_key(SeasonalGroup::order);
@@ -783,7 +789,9 @@ pub async fn get_city_picks(
     };
     let has_more = chosen.saturating_add(page.saturating_mul(page_size)) < total;
 
-    let of_seasons = seasonal.iter().flat_map(|group| &group.places);
+    let of_seasons = seasonal
+        .iter()
+        .flat_map(|group| group.places.iter().map(|(_, place)| place));
     let ids: HashSet<i32> = shown.iter().chain(of_seasons).map(|p| p.id).collect();
     let ids: Vec<i32> = ids.into_iter().collect();
     let reasons = reasons(db, &ids, view.companion(), &themes).await?;
@@ -811,7 +819,7 @@ pub async fn get_city_picks(
             .map(|group| SeasonalPlaces {
                 when: group.when,
                 what: group.what.to_owned(),
-                places: group.places.into_iter().map(card).collect(),
+                places: group.places.into_iter().map(|(_, p)| card(p)).collect(),
             })
             .collect(),
         has_more,

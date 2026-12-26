@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
-use crate::dto::city::{CompanionStat, PlaceReason};
+use crate::dto::city::{CompanionStat, PlaceReason, PlaceSeason};
 
 #[derive(Debug, Deserialize)]
 pub struct MapPlacesRequest {
@@ -101,6 +101,8 @@ pub struct PlaceDetailResponse {
     pub author_count: i64,
     /// The numbers of the city lists. None for a place outside of a city, like a day trip
     pub in_city: Option<PlaceInCity>,
+    /// In the order of the year. Empty for most places
+    pub seasons: Vec<PlaceSeasonDetail>,
     /// The first page, in the order of the line that the city lists show
     pub reasons: Vec<PlaceReason>,
     /// On all pages
@@ -133,6 +135,14 @@ pub struct PlaceTheme {
     pub name: String,
     /// 2 or more: the place is surely one of this theme
     pub score: i16,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlaceSeasonDetail {
+    #[serde(flatten)]
+    pub season: PlaceSeason,
+    /// What the posts say about the place at that time
+    pub reasons: Vec<PlaceReason>,
 }
 
 #[derive(Debug, Serialize)]

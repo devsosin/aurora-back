@@ -15,6 +15,7 @@ use crate::{
     error::{AppError, AppResult},
     services::{
         city::{self, AUTHOR_SQL, COMPANIONS_SQL, REASON_ORDER_SQL},
+        season::{self, Season},
         theme::{self, LINES_SQL},
     },
 };
@@ -329,6 +330,10 @@ pub async fn get_place(
         .remove(&place.id)
         .unwrap_or_default();
     let in_city = city::place_in_city(db, place.id, &ids).await?;
+    let seasons = season::of_places(db, &[place.id], companion)
+        .await?
+        .remove(&place.id)
+        .unwrap_or_default();
 
     let authors: HashSet<&str> = articles.iter().map(|a| a.author.as_str()).collect();
     let author_count = authors.len() as i64;
@@ -352,6 +357,7 @@ pub async fn get_place(
             .collect(),
         author_count,
         in_city,
+        seasons: seasons.into_iter().map(Season::into_detail).collect(),
         reasons: page_of(reasons, 0, DEFAULT_TEXT_PAGE),
         reason_count,
         articles: page_of(articles, 0, DEFAULT_TEXT_PAGE)

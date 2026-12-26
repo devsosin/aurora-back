@@ -441,6 +441,20 @@ async fn place_rows(db: &PgPool, city: Option<&str>) -> AppResult<Vec<PlaceRow>>
 /// themes. Places with more go first.
 type Match = (usize, i64);
 
+/// Places with the same season label.
+struct SeasonalGroup<'a> {
+    when: &'static str,
+    what: &'a str,
+    places: Vec<&'a PlaceRow>,
+}
+
+impl<'a> SeasonalGroup<'a> {
+    fn order(&self) -> (Option<usize>, std::cmp::Reverse<usize>, &'a str) {
+        let most_first = std::cmp::Reverse(self.places.len());
+        (season::order(self.when), most_first, self.what)
+    }
+}
+
 fn match_of(themes: &[Theme], asked: impl Fn(&str) -> bool, min_score: i16) -> Match {
     let of_place = themes.iter();
     let asked = of_place.filter(|theme| theme.score >= min_score && asked(&theme.name));
@@ -553,20 +567,6 @@ fn pass<'a>(
         }
     }
     chosen
-}
-
-/// Places with the same season label.
-struct SeasonalGroup<'a> {
-    when: &'static str,
-    what: &'a str,
-    places: Vec<&'a PlaceRow>,
-}
-
-impl<'a> SeasonalGroup<'a> {
-    fn order(&self) -> (Option<usize>, std::cmp::Reverse<usize>, &'a str) {
-        let most_first = std::cmp::Reverse(self.places.len());
-        (season::order(self.when), most_first, self.what)
-    }
 }
 
 /// The labelled places of a city in the order of the year, the labels of the most places first.

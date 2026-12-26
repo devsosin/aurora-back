@@ -52,7 +52,8 @@ pub struct ViewStatus {
     pub closed_reason: Option<ClosedReason>,
     /// Authors whose articles the view is made from
     pub author_count: i64,
-    /// Places that pass the rules of the view, also when it is closed
+    /// Length of the chosen list, also when the view is closed. An open view can have fewer than
+    /// it needs to open: that counts facilities such as supermarkets, the list leaves them out
     pub place_count: usize,
 }
 

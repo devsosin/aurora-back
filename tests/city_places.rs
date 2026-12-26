@@ -435,8 +435,8 @@ async fn a_place_comes_with_a_first_page_and_useful_reasons_first(db: PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn a_chain_has_one_branch_in_the_list(db: PgPool) {
     seed(&db).await;
-    place(&db, 10, "돈키호테 A점", "쇼핑몰", 121.5).await;
-    place(&db, 11, "메가 돈키호테 B점", "쇼핑몰", 121.5).await;
+    place(&db, 10, "콩카페 A점", "카페", 121.5).await;
+    place(&db, 11, "시내 콩카페 B점", "카페", 121.5).await;
     for i in 0..7 {
         let places: &[i32] = if i < 6 { &[10, 11] } else { &[11] };
         article(&db, &format!("p{i}"), None, &["타이베이"], places).await;
@@ -444,6 +444,60 @@ async fn a_chain_has_one_branch_in_the_list(db: PgPool) {
     let top = ids(&picks(&db, "").await);
     assert!(top.contains(&11) && !top.contains(&10), "{top:?}");
     assert_eq!(ids(&picks(&db, "page=1").await), [10]);
+}
+
+/// An errand is no reason to travel. A mall, a sight or the bar of a hotel can be one.
+#[sqlx::test(migrations = "./migrations")]
+async fn facilities_are_only_on_the_later_pages(db: PgPool) {
+    seed(&db).await;
+    let facilities = [
+        (10, "시내 롯데 마트", "쇼핑몰"),
+        (11, "A 환전소", "기타"),
+        (12, "메가 돈키호테", "쇼핑몰"),
+        (13, "B 리조트", "기타"),
+    ];
+    let to_visit = [
+        (20, "C 백화점", "쇼핑몰"),
+        (21, "D 마트 거리", "관광명소"),
+        (22, "E 호텔 루프탑 바", "기타"),
+        (23, "팝마트 F점", "쇼핑몰"),
+    ];
+    let mut named = Vec::new();
+    for (id, name, category) in facilities.into_iter().chain(to_visit) {
+        place(&db, id, name, category, 121.5).await;
+        named.push(id);
+    }
+    for i in 0..7 {
+        article(&db, &format!("p{i}"), None, &["타이베이"], &named).await;
+    }
+
+    let top = picks(&db, "").await;
+    assert_eq!(ids(&top)[9..], [20, 21, 22, 23]);
+    assert_eq!(top["view"]["placeCount"], 13);
+    assert_eq!(top["hasMore"], true);
+    assert_eq!(ids(&picks(&db, "page=1").await), [10, 11, 12, 13]);
+    let shopping = picks(&db, "themes=쇼핑").await;
+    assert_eq!(ids(&shopping), [20, 23]);
+    let found = get(&db, "/v1/places/search?name=환전소").await;
+    assert!(found.to_string().contains("A 환전소"), "{found}");
+}
+
+/// Leaving them out must not close a city that was open.
+#[sqlx::test(migrations = "./migrations")]
+async fn facilities_count_when_a_view_opens(db: PgPool) {
+    for id in 1..=7 {
+        place(&db, id, &format!("Sight {id}"), "관광명소", 121.5).await;
+    }
+    place(&db, 8, "G 마트", "쇼핑몰", 121.5).await;
+    for i in 0..5 {
+        let named: Vec<i32> = (1..=8).collect();
+        article(&db, &format!("p{i}"), None, &["타이베이"], &named).await;
+    }
+    let top = picks(&db, "").await;
+    assert_eq!(top["view"]["open"], true);
+    assert_eq!(top["view"]["placeCount"], 7);
+    assert_eq!(ids(&top), [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(ids(&picks(&db, "page=1").await), [8]);
 }
 
 #[sqlx::test(migrations = "./migrations")]

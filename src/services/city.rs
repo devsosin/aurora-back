@@ -34,7 +34,7 @@ const FIRST_VISIT_FOOD: usize = 3;
 const MIN_LIFT: f64 = 1.3;
 /// Authors a companion view needs to open.
 const MIN_VIEW_AUTHORS: i64 = 25;
-/// Places any view needs to open. A city is listed when its `top` view is open.
+/// Places any view needs to open, facilities included. A city is listed when its `top` view is open.
 const MIN_VIEW_PLACES: usize = 8;
 /// Places farther from the middle of the city are day trips.
 const CITY_RADIUS_M: f64 = 40_000.0;
@@ -114,6 +114,49 @@ const CHAINS: [&str; 33] = [
     "mk수끼",
     "빅c",
 ];
+
+/// Kinds that say too little: both malls that people travel for and places for an errand have them.
+const MIXED_CATEGORIES: [&str; 2] = ["쇼핑몰", "기타"];
+/// Places of `MIXED_CATEGORIES` that serve a trip and are no reason for one, by a part of the name.
+/// Written like `place_name_norm` does. Not here: "마켓" and "시장", which are sights as often.
+const FACILITIES: [&str; 26] = [
+    // Changing money
+    "환전",
+    // Groceries and daily needs
+    "마트",
+    "슈퍼마켓",
+    "supermarket",
+    "편의점",
+    "까르푸",
+    "빅c",
+    "로피아",
+    "빈땅마켓",
+    "mercadona",
+    "고메마켓",
+    "세븐일레븐",
+    "로손",
+    "돈키",
+    // Medicine and cosmetics
+    "약국",
+    "드럭스토어",
+    "왓슨스",
+    "올리브영",
+    "마츠모토키요시",
+    "다이코쿠드럭",
+    // Souvenir shops
+    "기념품",
+    "gift",
+    "엘스토어",
+    // Transit
+    "국제공항",
+    "면세점",
+    // A hotel that is not stored as one
+    "인터컨티넨탈",
+];
+/// The same at the end of the name only: the bar of a hotel can be a reason to go.
+const FACILITY_ENDINGS: [&str; 2] = ["호텔", "리조트"];
+/// Has the name of a facility and is none: a toy shop.
+const NO_FACILITY: &str = "팝마트";
 
 // ── Shared SQL ────────────────────────────────────────────────────────────────
 
@@ -278,6 +321,17 @@ impl PlaceRow {
         let name = self.name_norm.as_deref()?;
         CHAINS.into_iter().find(|chain| name.contains(chain))
     }
+
+    /// Whether one goes there for an errand and not for the place itself.
+    fn is_facility(&self) -> bool {
+        let Some(name) = self.name_norm.as_deref() else {
+            return false;
+        };
+        MIXED_CATEGORIES.contains(&self.category.as_str())
+            && !name.contains(NO_FACILITY)
+            && (FACILITIES.iter().any(|part| name.contains(part))
+                || FACILITY_ENDINGS.iter().any(|end| name.ends_with(end)))
+    }
 }
 
 fn spellings() -> (Vec<&'static str>, Vec<&'static str>) {
@@ -413,9 +467,24 @@ fn theme_counts(
     theme::THEMES.map(count).into()
 }
 
-/// The chosen list of a view. `places` are those of one city, the most authors first; `themed`
-/// has what the places have of the asked themes and moves places with more of it up.
+/// The chosen list of a view, without facilities: they stay on the later pages and in the search.
+/// `places` are those of one city, the most authors first; `themed` has what the places have of the
+/// asked themes and moves places with more of it up.
 fn choose<'a>(
+    view: View,
+    places: &[&'a PlaceRow],
+    themed: &HashMap<i32, Match>,
+) -> Vec<&'a PlaceRow> {
+    let places: Vec<_> = places
+        .iter()
+        .copied()
+        .filter(|p| !p.is_facility())
+        .collect();
+    pass(view, &places, themed)
+}
+
+/// The places that pass the rules of a view, in its order and no more than it shows.
+fn pass<'a>(
     view: View,
     places: &[&'a PlaceRow],
     themed: &HashMap<i32, Match>,
@@ -485,6 +554,8 @@ fn choose<'a>(
 
 fn status(view: View, places: &[&PlaceRow]) -> ViewStatus {
     let place_count = choose(view, places, &HashMap::new()).len();
+    // Facilities count here: people wrote enough about the city, also if a list gets a bit shorter.
+    let passed = pass(view, places, &HashMap::new()).len();
     let author_count = places.first().map_or(0, |p| match view {
         View::With(who) => p.city_with[who],
         View::Repeat => 0,
@@ -502,10 +573,10 @@ fn status(view: View, places: &[&PlaceRow]) -> ViewStatus {
                 COMPANIONS[who].label
             ),
         }),
-        _ if place_count < MIN_VIEW_PLACES => Some(ClosedReason {
+        _ if passed < MIN_VIEW_PLACES => Some(ClosedReason {
             code: "NOT_ENOUGH_PLACES",
             message: format!(
-                "기준을 넘은 장소가 {place_count}곳입니다. {MIN_VIEW_PLACES}곳부터 보여 줍니다."
+                "기준을 넘은 장소가 {passed}곳입니다. {MIN_VIEW_PLACES}곳부터 보여 줍니다."
             ),
         }),
         _ => None,

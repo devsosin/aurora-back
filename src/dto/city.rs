@@ -74,6 +74,10 @@ pub struct CityPicksResponse {
     /// closed, or no run of aurora-collector is active
     pub themes: Vec<ThemeCount>,
     pub places: Vec<CityPlaceItem>,
+    /// Places of the city by the time of the year they are best at, those outside of the chosen
+    /// list too, the same on every page. With `themes`, only places that surely have one of them.
+    /// Only in `top`, and only when the city has two or more such places, whatever `themes` asks
+    pub seasonal: Vec<SeasonalPlaces>,
     pub has_more: bool,
     /// Places on all pages
     pub total: usize,
@@ -88,6 +92,15 @@ pub struct ThemeCount {
 }
 
 #[derive(Debug, Serialize)]
+pub struct SeasonalPlaces {
+    /// 봄 | 여름 | 가을 | 겨울
+    pub when: &'static str,
+    pub what: String,
+    /// The most authors first
+    pub places: Vec<CityPlaceItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CityPlaceItem {
     pub id: i32,
@@ -99,9 +112,24 @@ pub struct CityPlaceItem {
     /// Always there in the chosen list
     pub reason: Option<PlaceReason>,
     pub companions: Vec<CompanionStat>,
+    /// In the order of the year. Empty for most places
+    pub seasons: Vec<PlaceSeason>,
 }
 
-#[derive(Debug, Serialize)]
+/// A time of the year at which a place is best
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceSeason {
+    /// 봄 | 여름 | 가을 | 겨울
+    pub when: &'static str,
+    pub what: String,
+    /// One sentence to show
+    pub line: String,
+    /// People who say so
+    pub author_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaceReason {
     pub text: String,

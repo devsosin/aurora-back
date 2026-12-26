@@ -10,13 +10,14 @@ use crate::{
     dto::city::{
         CityOverviewItem, CityPicksQuery, CityPicksResponse, CityPlaceItem, CityRouteItem,
         CityRoutesQuery, CityRoutesResponse, ClosedReason, CompanionStat, PlaceReason, RouteStop,
-        StopPlace, ThemeCount, ViewStatus,
+        SeasonalPlaces, StopPlace, ThemeCount, ViewStatus,
     },
     dto::place::PlaceInCity,
     error::{AppError, AppResult},
     services::{
         article::repeats_merged,
         place,
+        season::{self, Season},
         theme::{self, Theme, LINES_SQL},
     },
 };
@@ -38,6 +39,8 @@ const MIN_VIEW_AUTHORS: i64 = 25;
 const MIN_VIEW_PLACES: usize = 8;
 /// Places farther from the middle of the city are day trips.
 const CITY_RADIUS_M: f64 = 40_000.0;
+/// Places with a season label that a city needs before it shows them by season.
+const MIN_SEASONAL_PLACES: usize = 2;
 /// Known places that make an article a route.
 const MIN_ROUTE_PLACES: i64 = 3;
 
@@ -552,6 +555,48 @@ fn pass<'a>(
     chosen
 }
 
+/// Places with the same season label.
+struct SeasonalGroup<'a> {
+    when: &'static str,
+    what: &'a str,
+    places: Vec<&'a PlaceRow>,
+}
+
+impl<'a> SeasonalGroup<'a> {
+    fn order(&self) -> (Option<usize>, std::cmp::Reverse<usize>, &'a str) {
+        let most_first = std::cmp::Reverse(self.places.len());
+        (season::order(self.when), most_first, self.what)
+    }
+}
+
+/// The labelled places of a city in the order of the year, the labels of the most places first.
+/// None when there are too few. `places` have the most authors first, and so has each group.
+fn seasonal<'a>(
+    places: &[&'a PlaceRow],
+    seasons_of: &'a HashMap<i32, Vec<Season>>,
+) -> Vec<SeasonalGroup<'a>> {
+    if seasons_of.len() < MIN_SEASONAL_PLACES {
+        return vec![];
+    }
+    let mut groups: Vec<SeasonalGroup> = Vec::new();
+    for place in places {
+        for season in seasons_of.get(&place.id).into_iter().flatten() {
+            let same =
+                |group: &&mut SeasonalGroup| group.when == season.when && group.what == season.what;
+            match groups.iter_mut().find(same) {
+                Some(group) => group.places.push(place),
+                None => groups.push(SeasonalGroup {
+                    when: season.when,
+                    what: &season.what,
+                    places: vec![place],
+                }),
+            }
+        }
+    }
+    groups.sort_by_key(SeasonalGroup::order);
+    groups
+}
+
 fn status(view: View, places: &[&PlaceRow]) -> ViewStatus {
     let place_count = choose(view, places, &HashMap::new()).len();
     // Facilities count here: people wrote enough about the city, also if a list gets a bit shorter.
@@ -677,6 +722,7 @@ pub async fn get_city_picks(
             view: status,
             themes: vec![],
             places: vec![],
+            seasonal: vec![],
             has_more: false,
             total: 0,
         });
@@ -694,6 +740,13 @@ pub async fn get_city_picks(
         vec![]
     };
 
+    let ids: Vec<i32> = places.iter().map(|p| p.id).collect();
+    let seasons_of = season::of_places(db, &ids, None).await?;
+    let mut seasonal = match view {
+        View::Top => seasonal(&places, &seasons_of),
+        _ => vec![],
+    };
+
     // Asked themes that a place surely has, and those that it may have: only for later pages.
     let (mut sure, mut maybe) = (HashMap::new(), HashMap::new());
     if !themes.is_empty() {
@@ -703,6 +756,11 @@ pub async fn get_city_picks(
             maybe.insert(*id, match_of(of_place, asked, 1));
         }
         places.retain(|p| maybe[&p.id].0 > 0);
+        for group in &mut seasonal {
+            group.places.retain(|p| sure[&p.id].0 > 0);
+        }
+        seasonal.retain(|group| !group.places.is_empty());
+        seasonal.sort_by_key(SeasonalGroup::order);
     }
 
     let sure_places: Vec<_> = places
@@ -725,23 +783,35 @@ pub async fn get_city_picks(
     };
     let has_more = chosen.saturating_add(page.saturating_mul(page_size)) < total;
 
-    let ids: Vec<i32> = shown.iter().map(|p| p.id).collect();
-    let mut reasons = reasons(db, &ids, view.companion(), &themes).await?;
+    let of_seasons = seasonal.iter().flat_map(|group| &group.places);
+    let ids: HashSet<i32> = shown.iter().chain(of_seasons).map(|p| p.id).collect();
+    let ids: Vec<i32> = ids.into_iter().collect();
+    let reasons = reasons(db, &ids, view.companion(), &themes).await?;
+    let card = |p: &PlaceRow| CityPlaceItem {
+        id: p.id,
+        name: p.name.clone(),
+        category: p.category.clone(),
+        lat: p.lat,
+        lng: p.lng,
+        author_count: p.authors,
+        reason: reasons.get(&p.id).cloned(),
+        companions: p.companions(),
+        seasons: seasons_of
+            .get(&p.id)
+            .map(|seasons| seasons.iter().map(Season::to_card).collect())
+            .unwrap_or_default(),
+    };
     Ok(CityPicksResponse {
         city: city.to_owned(),
         view: status,
         themes: theme_counts,
-        places: shown
+        places: shown.into_iter().map(card).collect(),
+        seasonal: seasonal
             .into_iter()
-            .map(|p| CityPlaceItem {
-                id: p.id,
-                name: p.name.clone(),
-                category: p.category.clone(),
-                lat: p.lat,
-                lng: p.lng,
-                author_count: p.authors,
-                reason: reasons.remove(&p.id),
-                companions: p.companions(),
+            .map(|group| SeasonalPlaces {
+                when: group.when,
+                what: group.what.to_owned(),
+                places: group.places.into_iter().map(card).collect(),
             })
             .collect(),
         has_more,

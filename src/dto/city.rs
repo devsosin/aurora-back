@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::dto::place::PlaceStatus;
+
 // ── Request DTOs ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
@@ -53,7 +55,8 @@ pub struct ViewStatus {
     /// Authors whose articles the view is made from
     pub author_count: i64,
     /// Length of the chosen list, also when the view is closed. An open view can have fewer than
-    /// it needs to open: that counts facilities such as supermarkets, the list leaves them out
+    /// it needs to open: that counts facilities such as supermarkets and places that closed for
+    /// good, the list leaves them out
     pub place_count: usize,
 }
 
@@ -111,6 +114,8 @@ pub struct CityPlaceItem {
     pub author_count: i64,
     /// A line written for the place, from no single post. Most places have none
     pub line: Option<String>,
+    /// Never closed: such places are in no list. None for most places
+    pub status: Option<PlaceStatus>,
     /// Always there in the chosen list
     pub reason: Option<PlaceReason>,
     pub companions: Vec<CompanionStat>,

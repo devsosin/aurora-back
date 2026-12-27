@@ -5,5 +5,6 @@ pub mod city;
 pub mod fact;
 pub mod oauth;
 pub mod place;
+pub mod report;
 pub mod season;
 pub mod theme;

@@ -67,6 +67,74 @@ COMMIT;
 
 이전 이미지로 돌아가면 폐업한 곳이 추천에 다시 나온다. 테이블과 내용은 그대로 두면 된다.
 
+### 019 `tb_place_report`: 방문자 제보
+
+- 테이블만 만든다. 장소, 답, 날짜마다 개수만 저장하고 IP, 기기, 글은 저장하지 않는다. nginx 접속 기록의 IP 는 지금처럼 남는다.
+- 제보는 화면을 바꾸지 않는다. `GET /v1/reports` 가 마지막으로 확인한 날 **뒤의** 개수를 준다. 확인한 날은 `tb_place_fact` 의 `checked_on` 이다. 그래서 확인했더니 그대로였던 곳도 행(`open` 등)을 새로 넣어야 제보가 목록에서 빠진다.
+- **제보 버튼이 있는 화면보다 먼저** 배포하고, 아래 nginx 규칙도 화면보다 먼저 넣는다.
+
+배포한 뒤 확인한다. 없는 장소로 시험하므로 아무것도 저장되지 않는다.
+
+```bash
+docker exec <DB 컨테이너> psql -U <DB 사용자> <DB 이름> -c \
+  "SELECT version, success FROM _sqlx_migrations WHERE version >= 18" -c \
+  "SELECT tableowner FROM pg_tables WHERE tablename = 'tb_place_report'"
+curl -s https://aurora.sosin.biz/v1/reports                                       # []
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Content-Type: application/json' \
+  -d '{"answer":"same"}' https://aurora.sosin.biz/v1/places/0/reports             # 404
+```
+
+#### nginx: 제보는 IP 마다 1분에 5건 (처음 한 번)
+
+nginx 는 다른 서비스도 함께 처리한다. 그래서 **재시작하지 않고**, `nginx -t` 를 통과했을 때만 reload 한다.
+
+1. 컨테이너가 보는 설정과 서버의 파일이 같은지 확인하고 백업한다. `diff` 가 무언가를 출력하면 멈춘다.
+
+   ```bash
+   cd <nginx.conf 가 있는 폴더>
+   docker exec <nginx 컨테이너> cat /etc/nginx/conf.d/default.conf | diff - nginx.conf && echo 같음
+   cp nginx.conf nginx.conf.bak-$(date +%Y%m%d-%H%M%S)
+   cp nginx.conf nginx.conf.new
+   ```
+
+2. `nginx.conf.new` 의 맨 위, 모든 `server` 블록 **밖에** 넣는다.
+
+   ```nginx
+   # 제보를 보내는 요청만 센다. 나머지는 값이 비어서 이 제한을 받지 않는다.
+   map "$request_method $uri" $report_client {
+       "~^POST /v1/places/[^/]+/reports" $binary_remote_addr;
+       default "";
+   }
+   limit_req_zone $report_client zone=place_reports:1m rate=5r/m;
+   ```
+
+3. 오로라의 `/v1` 에 이미 있는 `limit_req` 줄(분당 100건) **바로 아래에** 넣는다. 있던 줄은 지우지 않는다. 근처에 `limit_req_status` 가 이미 있으면 둘째 줄은 뺀다.
+
+   ```nginx
+   limit_req zone=place_reports burst=4 nodelay;
+   limit_req_status 429;
+   ```
+
+4. 파일을 갈아 끼우지 말고 내용만 덮어쓴다. `mv` 로 바꾸면 컨테이너는 예전 파일을 계속 본다.
+
+   ```bash
+   diff nginx.conf nginx.conf.new          # 바꾼 곳만 나오는지 확인
+   cat nginx.conf.new > nginx.conf
+   docker exec <nginx 컨테이너> nginx -t && docker exec <nginx 컨테이너> nginx -s reload
+   ```
+
+   `nginx -t` 가 실패하면 reload 되지 않고 이전 설정으로 계속 동작한다. 바로 백업으로 되돌린다: `cat nginx.conf.bak-<시각> > nginx.conf`
+
+5. 확인한다. 404 가 다섯 번 나온 뒤 429 가 나오고, 다른 주소는 200 이어야 한다.
+
+   ```bash
+   for i in 1 2 3 4 5 6 7; do curl -s -o /dev/null -w '%{http_code} ' -H 'Content-Type: application/json' \
+     -d '{"answer":"same"}' https://aurora.sosin.biz/v1/places/0/reports; done; echo
+   curl -s -o /dev/null -w '%{http_code}\n' https://aurora.sosin.biz/v1/reports
+   ```
+
+한 번에 5건까지 받고, 그 뒤로는 12초마다 1건을 받는다.
+
 ## 되돌리기
 
 위 명령에 이전 SHA 를 넣는다. 이전 SHA 는 Actions 의 Deploy 실행 목록 제목에 있다. GitHub 를 쓸 수 없으면 서버에서:

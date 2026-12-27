@@ -52,6 +52,12 @@ pub fn create_router(state: AppState) -> Router {
             "/v1/places/:id/mentions",
             get(handlers::place::get_place_mentions),
         )
+        // Reports of visitors
+        .route(
+            "/v1/places/:id/reports",
+            post(handlers::report::create_report),
+        )
+        .route("/v1/reports", get(handlers::report::list_reports))
         // Bookmarks (JWT required — enforced via AuthUser extractor in handlers)
         .route(
             "/v1/bookmarks/folders",

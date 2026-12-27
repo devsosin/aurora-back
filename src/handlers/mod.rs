@@ -3,3 +3,4 @@ pub mod auth;
 pub mod bookmark;
 pub mod city;
 pub mod place;
+pub mod report;

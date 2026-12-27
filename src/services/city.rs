@@ -16,7 +16,7 @@ use crate::{
     error::{AppError, AppResult},
     services::{
         article::repeats_merged,
-        place,
+        place::{self, PLACE_LINES_SQL},
         season::{self, Season},
         theme::{self, Theme, LINES_SQL},
     },
@@ -290,6 +290,7 @@ struct PlaceRow {
     known: i64,
     with: Vec<i64>,
     has_reason: bool,
+    line: Option<String>,
 }
 
 impl PlaceRow {
@@ -412,11 +413,12 @@ async fn place_rows(db: &PgPool, city: Option<&str>) -> AppResult<Vec<PlaceRow>>
             p.id, p.name, p.category,
             CASE WHEN s.authors >= $4 THEN place_name_norm(p.name) END AS name_norm,
             ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng,
-            s.authors, s.known, s.with_whom AS "with", s.has_reason
+            s.authors, s.known, s.with_whom AS "with", s.has_reason, line.line
         FROM stat s
         JOIN city c ON c.city = s.city
         JOIN middle m ON m.city = s.city
         JOIN tb_place p ON p.id = s.place_id
+        LEFT JOIN {PLACE_LINES_SQL} AS line ON line.place_id = p.id
         WHERE ST_DistanceSphere(p.geom, ST_SetSRID(ST_MakePoint(m.lng, m.lat), 4326)) <= $5
         ORDER BY c.city_authors DESC, c.city, s.authors DESC, p.id
         "#,
@@ -802,6 +804,7 @@ pub async fn get_city_picks(
         lat: p.lat,
         lng: p.lng,
         author_count: p.authors,
+        line: p.line.clone(),
         reason: reasons.get(&p.id).cloned(),
         companions: p.companions(),
         seasons: seasons_of

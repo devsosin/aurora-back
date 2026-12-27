@@ -34,6 +34,17 @@ const MAX_NAME_CHARS: usize = 255;
 /// Number of cluster cells along the longest axis
 const CLUSTER_CELLS: f64 = 15.0;
 
+/// The lines that aurora-collector loads (LOAD_LINES.md there), as a table `(place_id, line)` of kept
+/// places. A place's own line goes before that of a place merged into it.
+pub(crate) const PLACE_LINES_SQL: &str = "(
+    SELECT DISTINCT ON (COALESCE(r.new_place_id, l.place_id))
+        COALESCE(r.new_place_id, l.place_id) AS place_id, l.line
+    FROM tb_place_line l
+    LEFT JOIN tb_place_redirect r ON r.old_place_id = l.place_id
+    WHERE l.undone_at IS NULL
+    ORDER BY COALESCE(r.new_place_id, l.place_id), r.new_place_id NULLS FIRST, l.id
+)";
+
 #[derive(Debug, FromRow)]
 struct PlacePinRow {
     id: i32,
@@ -41,6 +52,16 @@ struct PlacePinRow {
     category: String,
     lat: f64,
     lng: f64,
+}
+
+#[derive(Debug, FromRow)]
+struct KeptPlaceRow {
+    id: i32,
+    name: String,
+    category: String,
+    lat: f64,
+    lng: f64,
+    line: Option<String>,
 }
 
 #[derive(Debug, FromRow)]
@@ -347,6 +368,7 @@ pub async fn get_place(
         category: place.category,
         lat: place.lat,
         lng: place.lng,
+        line: place.line,
         themes: themes
             .into_iter()
             .filter(|theme| theme.score >= theme::MIN_SCORE)
@@ -408,13 +430,14 @@ pub async fn get_place_articles(
 }
 
 /// The place, or the one it was merged into.
-async fn find_kept(db: &PgPool, place_id: i32) -> AppResult<PlacePinRow> {
-    sqlx::query_as(
-        "SELECT p.id, p.name, p.category, ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng
+async fn find_kept(db: &PgPool, place_id: i32) -> AppResult<KeptPlaceRow> {
+    sqlx::query_as(&format!(
+        "SELECT p.id, p.name, p.category, ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng, line.line
          FROM tb_place p
          LEFT JOIN tb_place_redirect r ON r.old_place_id = $1
-         WHERE p.id = COALESCE(r.new_place_id, $1)",
-    )
+         LEFT JOIN {PLACE_LINES_SQL} AS line ON line.place_id = p.id
+         WHERE p.id = COALESCE(r.new_place_id, $1)"
+    ))
     .bind(place_id)
     .fetch_optional(db)
     .await

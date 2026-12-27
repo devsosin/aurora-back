@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use anyhow::Context;
-use sqlx::{FromRow, PgPool};
+use sqlx::{types::Json, FromRow, PgPool};
 
 use crate::{
     dto::{
@@ -9,12 +9,13 @@ use crate::{
         place::{
             MapPlacesRequest, PlaceArticle, PlaceArticlesResponse, PlaceDetailResponse,
             PlaceMentionResponse, PlacePinResponse, PlaceReasonsResponse, PlaceSearchItem,
-            PlaceTheme,
+            PlaceStatus, PlaceTheme,
         },
     },
     error::{AppError, AppResult},
     services::{
         city::{self, AUTHOR_SQL, COMPANIONS_SQL, REASON_ORDER_SQL},
+        fact,
         season::{self, Season},
         theme::{self, LINES_SQL},
     },
@@ -52,6 +53,7 @@ struct PlacePinRow {
     category: String,
     lat: f64,
     lng: f64,
+    status: Option<Json<PlaceStatus>>,
 }
 
 #[derive(Debug, FromRow)]
@@ -72,6 +74,7 @@ struct PlaceClusterRow {
     lat: f64,
     lng: f64,
     count: i32,
+    status: Option<Json<PlaceStatus>>,
 }
 
 #[derive(Debug, FromRow)]
@@ -141,17 +144,20 @@ async fn get_individual_places(
     categories: Option<Vec<String>>,
     user_id: Option<i64>,
 ) -> AppResult<Vec<PlacePinResponse>> {
-    let rows = sqlx::query_as::<_, PlacePinRow>(
+    let rows = sqlx::query_as::<_, PlacePinRow>(&format!(
         r#"
-        SELECT id, name, category, ST_Y(geom) AS lat, ST_X(geom) AS lng
+        SELECT id, name, category, ST_Y(geom) AS lat, ST_X(geom) AS lng, today.status
         FROM tb_place
+        LEFT JOIN {statuses} AS today ON today.place_id = tb_place.id
         WHERE geom && ST_MakeEnvelope($1, $2, $3, $4, 4326)
           AND ($5::text[] IS NULL OR category = ANY($5))
           AND NOT EXISTS (SELECT 1 FROM tb_place_redirect r WHERE r.old_place_id = tb_place.id)
+          AND today.is_closed IS NOT TRUE
         ORDER BY id
         LIMIT $6
         "#,
-    )
+        statuses = fact::statuses_sql(),
+    ))
     .bind(west)
     .bind(south)
     .bind(east)
@@ -191,6 +197,7 @@ async fn get_individual_places(
             lat: r.lat,
             lng: r.lng,
             count: 1,
+            status: r.status.map(|Json(status)| status),
         })
         .collect())
 }
@@ -207,18 +214,20 @@ async fn get_clustered_places(
     // epsilon scales with the bounds span so we get ~CLUSTER_CELLS cells
     let epsilon = span / CLUSTER_CELLS;
 
-    let rows = sqlx::query_as::<_, PlaceClusterRow>(
+    let rows = sqlx::query_as::<_, PlaceClusterRow>(&format!(
         r#"
         WITH clustered AS (
             SELECT
                 ST_ClusterDBSCAN(geom, eps := $6, minpoints := 1) OVER () AS cid,
-                id, name, category, geom
+                id, name, category, geom, today.status
             FROM tb_place
+            LEFT JOIN {statuses} AS today ON today.place_id = tb_place.id
             WHERE geom && ST_MakeEnvelope($1, $2, $3, $4, 4326)
               AND ($5::text[] IS NULL OR category = ANY($5))
               AND NOT EXISTS (
                   SELECT 1 FROM tb_place_redirect r WHERE r.old_place_id = tb_place.id
               )
+              AND today.is_closed IS NOT TRUE
         )
         SELECT
             CASE WHEN COUNT(*) = 1 THEN MIN(id)       END AS id,
@@ -226,12 +235,14 @@ async fn get_clustered_places(
             CASE WHEN COUNT(*) = 1 THEN MIN(category) END AS category,
             ST_Y(ST_Centroid(ST_Collect(geom)))            AS lat,
             ST_X(ST_Centroid(ST_Collect(geom)))            AS lng,
-            COUNT(*)::int                                  AS count
+            COUNT(*)::int                                  AS count,
+            CASE WHEN COUNT(*) = 1 THEN MIN(status::text)::json END AS status
         FROM clustered
         GROUP BY cid
         ORDER BY count DESC, MIN(id)
         "#,
-    )
+        statuses = fact::statuses_sql(),
+    ))
     .bind(west)
     .bind(south)
     .bind(east)
@@ -252,6 +263,7 @@ async fn get_clustered_places(
             lng: r.lng,
             count: r.count,
             is_bookmarked: false, // clusters don't have individual bookmark state
+            status: r.status.map(|Json(status)| status),
         })
         .collect())
 }
@@ -344,6 +356,7 @@ pub async fn get_place(
     .await
     .context("장소 별칭 조회 중 오류가 발생했습니다.")?;
 
+    let facts = fact::of_place(db, place.id).await?;
     let articles = articles_of(db, &ids).await?;
     let reasons = reasons_of(db, &ids, companion).await?;
     let themes = theme::of_places(db, &[(place.id, &place.category)])
@@ -369,6 +382,7 @@ pub async fn get_place(
         lat: place.lat,
         lng: place.lng,
         line: place.line,
+        facts,
         themes: themes
             .into_iter()
             .filter(|theme| theme.score >= theme::MIN_SCORE)
@@ -555,7 +569,7 @@ pub(crate) async fn with_merged(db: &PgPool, ids: &[i32]) -> AppResult<Vec<i32>>
 }
 
 /// Places with a name that has every word of `name` in it. The best match comes first, then the
-/// place with the most links.
+/// place with the most links. Places that closed for good come after all others.
 pub async fn search_places(
     db: &PgPool,
     name: &str,
@@ -568,7 +582,7 @@ pub async fn search_places(
     }
     // A name without brackets has one key, all of it, so the keys are made only for the others.
     // Normalized words have no `%`, `_` or `\`, so they need no escaping for LIKE.
-    let rows = sqlx::query_as::<_, PlaceSearchItem>(
+    let rows = sqlx::query_as::<_, PlaceSearchItem>(&format!(
         r#"
         WITH query AS MATERIALIZED (
             SELECT place_name_norm($1) AS whole, (
@@ -596,9 +610,10 @@ pub async fn search_places(
             FROM hit ORDER BY id, rank, is_alias, name
         )
         SELECT p.id, p.name, p.category, ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng,
-            CASE WHEN b.is_alias THEN b.name END AS matched_alias
+            CASE WHEN b.is_alias THEN b.name END AS matched_alias, today.status
         FROM best b
         JOIN tb_place p ON p.id = b.id
+        LEFT JOIN {statuses} AS today ON today.place_id = p.id
         CROSS JOIN LATERAL (
             SELECT count(*) AS links, bool_or($2 = ANY(a.city)) AS in_city
             FROM tb_mentioned_place mp
@@ -609,10 +624,11 @@ pub async fn search_places(
             )
         ) AS m
         WHERE $2::text IS NULL OR m.in_city
-        ORDER BY b.rank, m.links DESC, p.id
+        ORDER BY today.is_closed IS TRUE, b.rank, m.links DESC, p.id
         LIMIT $3
         "#,
-    )
+        statuses = fact::statuses_sql(),
+    ))
     .bind(name)
     .bind(city)
     .bind(MAX_NAMED_PLACES)

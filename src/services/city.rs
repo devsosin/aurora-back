@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
-use sqlx::{FromRow, PgPool};
+use sqlx::{types::Json, FromRow, PgPool};
 
 use crate::{
     dto::city::{
@@ -12,10 +12,11 @@ use crate::{
         CityRoutesQuery, CityRoutesResponse, ClosedReason, CompanionStat, PlaceReason, RouteStop,
         SeasonalPlaces, StopPlace, ThemeCount, ViewStatus,
     },
-    dto::place::PlaceInCity,
+    dto::place::{PlaceInCity, PlaceStatus, StatusKind},
     error::{AppError, AppResult},
     services::{
         article::repeats_merged,
+        fact,
         place::{self, PLACE_LINES_SQL},
         season::{self, Season},
         theme::{self, Theme, LINES_SQL},
@@ -291,6 +292,7 @@ struct PlaceRow {
     with: Vec<i64>,
     has_reason: bool,
     line: Option<String>,
+    status: Option<Json<PlaceStatus>>,
 }
 
 impl PlaceRow {
@@ -319,6 +321,13 @@ impl PlaceRow {
 
     fn is_listed(&self) -> bool {
         !EXCLUDED_CATEGORIES.contains(&self.category.as_str())
+    }
+
+    /// Whether it closed for good. Such a place counts when a view opens and is in no list.
+    fn is_closed(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|status| status.kind == StatusKind::Closed)
     }
 
     fn chain(&self) -> Option<&'static str> {
@@ -413,17 +422,20 @@ async fn place_rows(db: &PgPool, city: Option<&str>) -> AppResult<Vec<PlaceRow>>
             p.id, p.name, p.category,
             CASE WHEN s.authors >= $4 THEN place_name_norm(p.name) END AS name_norm,
             ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng,
-            s.authors, s.known, s.with_whom AS "with", s.has_reason, line.line
+            s.authors, s.known, s.with_whom AS "with", s.has_reason, line.line,
+            today.status
         FROM stat s
         JOIN city c ON c.city = s.city
         JOIN middle m ON m.city = s.city
         JOIN tb_place p ON p.id = s.place_id
         LEFT JOIN {PLACE_LINES_SQL} AS line ON line.place_id = p.id
+        LEFT JOIN {statuses} AS today ON today.place_id = p.id
         WHERE ST_DistanceSphere(p.geom, ST_SetSRID(ST_MakePoint(m.lng, m.lat), 4326)) <= $5
         ORDER BY c.city_authors DESC, c.city, s.authors DESC, p.id
         "#,
         city_with = with("a"),
         place_with = with("v"),
+        statuses = fact::statuses_sql(),
     );
     let rows = sqlx::query_as(&sql)
         .bind(city)
@@ -606,8 +618,10 @@ fn seasonal<'a>(
 }
 
 fn status(view: View, places: &[&PlaceRow]) -> ViewStatus {
-    let place_count = choose(view, places, &HashMap::new()).len();
-    // Facilities count here: people wrote enough about the city, also if a list gets a bit shorter.
+    let visitable: Vec<_> = places.iter().copied().filter(|p| !p.is_closed()).collect();
+    let place_count = choose(view, &visitable, &HashMap::new()).len();
+    // Facilities and closed places count here: people wrote enough about the city, also if a list
+    // gets a bit shorter.
     let passed = pass(view, places, &HashMap::new()).len();
     let author_count = places.first().map_or(0, |p| match view {
         View::With(who) => p.city_with[who],
@@ -695,7 +709,7 @@ pub async fn list_cities(db: &PgPool) -> AppResult<Vec<CityOverviewItem>> {
                 lng: city.city_lng,
                 article_count: city.article_count,
                 author_count: city.city_authors,
-                place_count: places.len(),
+                place_count: places.iter().filter(|p| !p.is_closed()).count(),
                 views: views.into(),
             })
         })
@@ -736,6 +750,11 @@ pub async fn get_city_picks(
         });
     }
 
+    // A place that closed does not hide the seasons of the others either.
+    let ids: Vec<i32> = places.iter().map(|p| p.id).collect();
+    let seasons_of = season::of_places(db, &ids, None).await?;
+    places.retain(|p| !p.is_closed());
+
     let of: Vec<_> = places.iter().map(|p| (p.id, p.category.as_str())).collect();
     let mut themes_of = theme::of_active_run(db, &of).await?;
     let is_computed = !themes_of.is_empty();
@@ -748,8 +767,6 @@ pub async fn get_city_picks(
         vec![]
     };
 
-    let ids: Vec<i32> = places.iter().map(|p| p.id).collect();
-    let seasons_of = season::of_places(db, &ids, None).await?;
     let mut seasonal = match view {
         View::Top => seasonal(&places, &seasons_of),
         _ => vec![],
@@ -805,6 +822,7 @@ pub async fn get_city_picks(
         lng: p.lng,
         author_count: p.authors,
         line: p.line.clone(),
+        status: p.status.as_ref().map(|Json(status)| status.clone()),
         reason: reasons.get(&p.id).cloned(),
         companions: p.companions(),
         seasons: seasons_of

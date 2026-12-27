@@ -34,6 +34,39 @@
 
    켰으면 워크플로가 같은 일을 하고, 컨테이너가 20초 동안 떠 있는지와 공개 API 응답까지 확인한다. 실패해도 자동으로 되돌리지 않는다.
 
+## 마이그레이션별로 할 일
+
+모두 위의 "배포하기" 순서를 따른다. 백업이 먼저다.
+
+앱 계정에는 `GRANT` 가 필요 없다. 서버가 시작할 때 `DATABASE_URL` 의 계정으로 테이블을 만들어서, 그 계정이 테이블의 주인이 된다. 새 테이블에 쓰는 **다른** 계정(수집기)만 권한을 따로 준다.
+
+### 018 `tb_place_fact`: 폐업, 휴업, 시간, 요금, 예약
+
+- 테이블만 만든다. 비어 있으면 API 는 전과 같은 답에 `status`(`null`)와 `facts`(`[]`)만 더해 준다. 지금 화면은 이 값을 쓰지 않으므로 화면보다 먼저 배포해도 된다.
+- 수집기의 `load-facts` 보다 **먼저** 배포한다.
+
+배포한 뒤 확인한다.
+
+```bash
+docker exec <DB 컨테이너> psql -U <DB 사용자> <DB 이름> -c \
+  "SELECT version, success FROM _sqlx_migrations WHERE version >= 18" -c \
+  "SELECT tableowner FROM pg_tables WHERE tablename = 'tb_place_fact'"
+curl -s https://aurora.sosin.biz/v1/places/73 | grep -o '"facts":\[[^]]*\]'    # "facts":[]
+```
+
+18 이 `t` 이고, 주인이 `DATABASE_URL` 의 계정이면 된다.
+
+`load-facts` 를 처음 실행하기 전에, 테이블 주인 계정으로 수집기 계정에 권한을 준다.
+
+```sql
+BEGIN;
+GRANT SELECT, INSERT, UPDATE (undone_at, replaced_batch_id) ON tb_place_fact TO <수집기 계정>;
+GRANT USAGE ON SEQUENCE tb_place_fact_id_seq TO <수집기 계정>;
+COMMIT;
+```
+
+이전 이미지로 돌아가면 폐업한 곳이 추천에 다시 나온다. 테이블과 내용은 그대로 두면 된다.
+
 ## 되돌리기
 
 위 명령에 이전 SHA 를 넣는다. 이전 SHA 는 Actions 의 Deploy 실행 목록 제목에 있다. GitHub 를 쓸 수 없으면 서버에서:

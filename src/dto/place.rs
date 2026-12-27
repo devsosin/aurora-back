@@ -1,5 +1,6 @@
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
+use sqlx::{types::Json, FromRow};
 
 use crate::dto::city::{CompanionStat, PlaceReason, PlaceSeason};
 
@@ -29,6 +30,8 @@ pub struct PlacePinResponse {
     /// Number of places in this cluster (1 = individual place)
     pub count: i32,
     pub is_bookmarked: bool,
+    /// Never closed: such places are not on the map. None for a cluster of several places
+    pub status: Option<PlaceStatus>,
 }
 
 #[derive(Debug, Serialize)]
@@ -83,6 +86,44 @@ pub struct PlaceSearchItem {
     pub lng: f64,
     /// The other name that matched. None when the current name did
     pub matched_alias: Option<String>,
+    /// Closed places come last
+    pub status: Option<Json<PlaceStatus>>,
+}
+
+/// Why a place cannot be visited as usual today
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceStatus {
+    pub kind: StatusKind,
+    pub text: String,
+    /// The last day of it. None when it is not known, or for good
+    pub ends_on: Option<NaiveDate>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusKind {
+    /// For good
+    Closed,
+    /// For a time
+    Paused,
+    /// Only a part can be visited
+    Partial,
+}
+
+/// Something that is true about a place today, with the page that says so
+#[derive(Debug, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceFact {
+    /// closed | paused | partial | open | hours | fee | booking
+    pub kind: String,
+    pub text: String,
+    pub starts_on: Option<NaiveDate>,
+    pub ends_on: Option<NaiveDate>,
+    pub source_url: String,
+    /// The text of the link to `source_url`
+    pub source_label: String,
+    pub checked_on: NaiveDate,
 }
 
 #[derive(Debug, Serialize)]
@@ -98,6 +139,8 @@ pub struct PlaceDetailResponse {
     pub lng: f64,
     /// As in the city lists
     pub line: Option<String>,
+    /// What stands in the way of a visit first. Empty for most places
+    pub facts: Vec<PlaceFact>,
     pub themes: Vec<PlaceTheme>,
     /// People who wrote about the place, in any article
     pub author_count: i64,

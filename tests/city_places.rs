@@ -482,6 +482,78 @@ async fn facilities_are_only_on_the_later_pages(db: PgPool) {
     assert!(found.to_string().contains("A 환전소"), "{found}");
 }
 
+/// The shops of Europe, also in the spellings the articles use, and names that only look like one.
+#[sqlx::test(migrations = "./migrations")]
+async fn european_shops_are_facilities(db: PgPool) {
+    let shops = [
+        "REWE to go",
+        "독일 슈퍼 REWE",
+        "dm-drogerie markt",
+        "dm-drug store market",
+        "DM(디엠)",
+        "dm 뉘른베르크점",
+        "프랑크푸르트 중앙역 dm",
+        "ROSSMANN",
+        "로스만 A점",
+        "Migros-Supermarkt - Zermatt",
+        "미그로스",
+        "알버트 하인",
+        "Albert Heijn (Albert Heijin)",
+        "Co.opmart Cong Quynh",
+        "Coop Supermarkt Luzern",
+        "Carrefour Tucheng Store",
+        "카르푸 익스프레스",
+        "까르프",
+        "ALDI SÜD",
+        "독일 슈퍼 ALDI",
+        "알디",
+        "Lidl",
+        "리들",
+        "PENNY",
+        "SPAR Hrvatska",
+        "Sapori & Dintorni Conad",
+        "Kaufland Schwedt",
+        "Netto",
+        "REMA 1000",
+        "윰보 (Jumbo)",
+        "윰보",
+        "Esselunga Gignoro",
+        "ICA Maxi",
+        "부츠(Boots)",
+        "메르카도나",
+    ];
+    let others = [
+        "HEMA",
+        "무스타파 센터",
+        "칼디",
+        "이온몰",
+        "다이소",
+        "미니소",
+        "막스앤스펜서",
+        "트레이더 조",
+        "KALDI",
+        "Landmark",
+        "Little Creatures Brewery",
+        "Cooper's Alehouse",
+        "Coop's Shot Tower",
+        "메르카도 센트럴",
+    ];
+    let mut named = Vec::new();
+    for (id, name) in (1..).zip(others.iter().chain(&shops)) {
+        place(&db, id, name, "쇼핑몰", 121.5).await;
+        named.push(id);
+    }
+    for i in 0..7 {
+        article(&db, &format!("p{i}"), None, &["타이베이"], &named).await;
+    }
+
+    let chosen = others.len() as i64;
+    assert_eq!(ids(&picks(&db, "").await), (1..=chosen).collect::<Vec<_>>());
+    let mut later = ids(&picks(&db, "page=1&pageSize=50").await);
+    later.sort();
+    assert_eq!(later, (chosen + 1..=named.len() as i64).collect::<Vec<_>>());
+}
+
 /// Leaving them out must not close a city that was open.
 #[sqlx::test(migrations = "./migrations")]
 async fn facilities_count_when_a_view_opens(db: PgPool) {

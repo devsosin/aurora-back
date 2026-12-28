@@ -38,6 +38,7 @@ pub fn create_router(state: AppState) -> Router {
         )
         // Map & Places
         .route("/v1/map/places", post(handlers::place::get_map_places))
+        .route("/v1/map/picks", get(handlers::map::get_map_picks))
         .route("/v1/places/search", get(handlers::place::search_places))
         .route("/v1/places/:id", get(handlers::place::get_place))
         .route(

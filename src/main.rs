@@ -1,6 +1,11 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
 
-use backend::{config::AppConfig, routes, AppState};
+use backend::{
+    config::AppConfig,
+    routes,
+    services::{self, map::MapCache},
+    AppState,
+};
 use dotenvy::dotenv;
 use sqlx::postgres::PgPoolOptions;
 use tracing::info;
@@ -30,7 +35,10 @@ async fn main() -> anyhow::Result<()> {
     migrator.set_ignore_missing(true);
     migrator.run(&db).await?;
 
-    let state = AppState { db, config };
+    let map = Arc::new(MapCache::default());
+    tokio::spawn(services::map::keep_fresh(db.clone(), map.clone()));
+
+    let state = AppState { db, config, map };
     let app = routes::create_router(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], 3000));

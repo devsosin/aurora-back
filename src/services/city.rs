@@ -9,8 +9,8 @@ use sqlx::{types::Json, FromRow, PgPool};
 use crate::{
     dto::city::{
         CityOverviewItem, CityPicksQuery, CityPicksResponse, CityPlaceItem, CityRouteItem,
-        CityRoutesQuery, CityRoutesResponse, ClosedReason, CompanionStat, PlaceReason, RouteStop,
-        SeasonalPlaces, StopPlace, ThemeCount, ViewStatus,
+        CityRoutesQuery, CityRoutesResponse, ClosedReason, CompanionStat, PlaceReason, PlaceSeason,
+        RouteStop, SeasonalPlaces, StopPlace, ThemeCount, ViewStatus,
     },
     dto::place::{PlaceInCity, PlaceStatus, StatusKind},
     error::{AppError, AppResult},
@@ -39,7 +39,7 @@ const MIN_VIEW_AUTHORS: i64 = 25;
 /// Places any view needs to open, facilities included. A city is listed when its `top` view is open.
 const MIN_VIEW_PLACES: usize = 8;
 /// Places farther from the middle of the city are day trips.
-const CITY_RADIUS_M: f64 = 40_000.0;
+pub(super) const CITY_RADIUS_M: f64 = 40_000.0;
 /// Places with a season label that a city needs before it shows them by season.
 const MIN_SEASONAL_PLACES: usize = 2;
 /// Known places that make an article a route.
@@ -51,7 +51,7 @@ const MAX_PAGE_SIZE: i64 = 50;
 
 /// Never in a list of places to visit.
 const EXCLUDED_CATEGORIES: [&str; 2] = ["교통시설", "숙소"];
-const SIGHT_CATEGORIES: [&str; 3] = ["관광명소", "액티비티/테마파크", "액티비티"];
+pub(super) const SIGHT_CATEGORIES: [&str; 3] = ["관광명소", "액티비티/테마파크", "액티비티"];
 const FOOD_CATEGORIES: [&str; 2] = ["식당", "카페"];
 
 /// Other spellings of a city in the articles, then the one that is shown.
@@ -180,7 +180,8 @@ pub(crate) const COMPANIONS_SQL: &str = "CASE WHEN a.companion LIKE '%추정%' T
     ]::text[], NULL) END";
 
 /// Whether the article says who the author went with, also someone without a view: a group.
-const COMPANION_KNOWN_SQL: &str = "(a.companion IS NOT NULL AND a.companion !~ '추정|^(null)?$')";
+pub(super) const COMPANION_KNOWN_SQL: &str =
+    "(a.companion IS NOT NULL AND a.companion !~ '추정|^(null)?$')";
 
 /// Which line about a place to show first, over the columns `companions`, `text`, `quality`,
 /// `mention_id` and, from `theme::LINES_SQL`, `fits` and `rank`: about an asked theme, of the
@@ -221,7 +222,7 @@ struct Companion {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum View {
+pub(super) enum View {
     Top,
     First,
     /// Position in `COMPANIONS`
@@ -230,7 +231,7 @@ enum View {
 }
 
 impl View {
-    const ALL: [View; 8] = [
+    pub(super) const ALL: [View; 8] = [
         View::Top,
         View::First,
         View::With(0),
@@ -250,14 +251,14 @@ impl View {
         }
     }
 
-    fn parse(key: &str) -> AppResult<Self> {
+    pub(super) fn parse(key: &str) -> AppResult<Self> {
         Self::ALL
             .into_iter()
             .find(|view| view.key() == key)
             .ok_or_else(|| AppError::Validation(format!("알 수 없는 보기입니다: {key}")))
     }
 
-    fn companion(self) -> Option<&'static str> {
+    pub(super) fn companion(self) -> Option<&'static str> {
         match self {
             View::With(who) => Some(COMPANIONS[who].key),
             _ => None,
@@ -269,37 +270,38 @@ impl View {
 
 /// One place of a city. The columns of the city are the same in all its rows.
 #[derive(Debug, FromRow)]
-struct PlaceRow {
-    city: String,
-    country: Option<String>,
-    city_lat: f64,
-    city_lng: f64,
-    article_count: i64,
-    city_authors: i64,
+pub(super) struct PlaceRow {
+    pub(super) city: String,
+    pub(super) country: Option<String>,
+    pub(super) city_lat: f64,
+    pub(super) city_lng: f64,
+    pub(super) article_count: i64,
+    pub(super) city_authors: i64,
     /// Authors who say who they went with
-    city_known: i64,
+    pub(super) city_known: i64,
     /// Per companion, in the order of `COMPANIONS`
-    city_with: Vec<i64>,
-    id: i32,
-    name: String,
-    /// Only for places with enough authors to be chosen
-    name_norm: Option<String>,
-    category: String,
-    lat: f64,
-    lng: f64,
-    authors: i64,
-    known: i64,
-    with: Vec<i64>,
-    has_reason: bool,
-    line: Option<String>,
-    status: Option<Json<PlaceStatus>>,
+    pub(super) city_with: Vec<i64>,
+    pub(super) id: i32,
+    pub(super) name: String,
+    /// As `place_name_norm` writes it
+    pub(super) name_norm: String,
+    pub(super) category: String,
+    pub(super) lat: f64,
+    pub(super) lng: f64,
+    pub(super) authors: i64,
+    pub(super) known: i64,
+    pub(super) with: Vec<i64>,
+    pub(super) has_reason: bool,
+    pub(super) line: Option<String>,
+    pub(super) status: Option<Json<PlaceStatus>>,
 }
 
 impl PlaceRow {
     /// How much more often the authors with this companion name the place than all who say who
     /// they went with.
-    fn lift(&self, who: usize) -> Option<f64> {
-        if self.with[who] < MIN_PLACE_AUTHORS {
+    pub(super) fn lift(&self, who: usize) -> Option<f64> {
+        // A place outside of the cities has nobody to compare with.
+        if self.with[who] < MIN_PLACE_AUTHORS || self.city_known == 0 {
             return None;
         }
         let of_companion = self.with[who] as f64 / self.city_with[who] as f64;
@@ -319,36 +321,66 @@ impl PlaceRow {
             .collect()
     }
 
-    fn is_listed(&self) -> bool {
+    pub(super) fn is_listed(&self) -> bool {
         !EXCLUDED_CATEGORIES.contains(&self.category.as_str())
     }
 
     /// Whether it closed for good. Such a place counts when a view opens and is in no list.
-    fn is_closed(&self) -> bool {
+    pub(super) fn is_closed(&self) -> bool {
         self.status
             .as_ref()
             .is_some_and(|status| status.kind == StatusKind::Closed)
     }
 
-    fn chain(&self) -> Option<&'static str> {
-        let name = self.name_norm.as_deref()?;
-        CHAINS.into_iter().find(|chain| name.contains(chain))
+    pub(super) fn chain(&self) -> Option<&'static str> {
+        CHAINS
+            .into_iter()
+            .find(|chain| self.name_norm.contains(chain))
     }
 
     /// Whether one goes there for an errand and not for the place itself.
-    fn is_facility(&self) -> bool {
-        let Some(name) = self.name_norm.as_deref() else {
-            return false;
-        };
+    pub(super) fn is_facility(&self) -> bool {
+        let name = &self.name_norm;
         MIXED_CATEGORIES.contains(&self.category.as_str())
             && !name.contains(NO_FACILITY)
             && (FACILITIES.iter().any(|part| name.contains(part))
                 || FACILITY_ENDINGS.iter().any(|end| name.ends_with(end)))
     }
+
+    pub(super) fn to_card(
+        &self,
+        reason: Option<PlaceReason>,
+        seasons: Vec<PlaceSeason>,
+    ) -> CityPlaceItem {
+        CityPlaceItem {
+            id: self.id,
+            name: self.name.clone(),
+            category: self.category.clone(),
+            lat: self.lat,
+            lng: self.lng,
+            author_count: self.authors,
+            line: self.line.clone(),
+            status: self.status.as_ref().map(|Json(status)| status.clone()),
+            reason,
+            companions: self.companions(),
+            seasons,
+        }
+    }
 }
 
-fn spellings() -> (Vec<&'static str>, Vec<&'static str>) {
+pub(super) fn spellings() -> (Vec<&'static str>, Vec<&'static str>) {
     CITY_SPELLINGS.into_iter().unzip()
+}
+
+/// The authors of `table` per companion, in the order of `COMPANIONS`.
+pub(super) fn with_sql(table: &str) -> String {
+    let count = |c: &Companion| {
+        format!(
+            "count(DISTINCT {table}.author) FILTER (WHERE '{}' = ANY({table}.who))",
+            c.key
+        )
+    };
+    format!("ARRAY[{}]", COMPANIONS.each_ref().map(count).join(", "))
 }
 
 fn shown_city(name: &str) -> &str {
@@ -363,17 +395,8 @@ fn shown_city(name: &str) -> &str {
 /// articles about that city only, and people instead of articles, after merging places.
 /// Sorted by city, then by authors. Sorting by the rules of a language would take half of the time
 /// for all cities, hence "C".
-async fn place_rows(db: &PgPool, city: Option<&str>) -> AppResult<Vec<PlaceRow>> {
+pub(super) async fn place_rows(db: &PgPool, city: Option<&str>) -> AppResult<Vec<PlaceRow>> {
     let (spelled, shown) = spellings();
-    let with = |table: &str| {
-        let count = |c: &Companion| {
-            format!(
-                "count(DISTINCT {table}.author) FILTER (WHERE '{}' = ANY({table}.who))",
-                c.key
-            )
-        };
-        format!("ARRAY[{}]", COMPANIONS.each_ref().map(count).join(", "))
-    };
     let sql = format!(
         r#"
         WITH article AS MATERIALIZED (
@@ -420,7 +443,7 @@ async fn place_rows(db: &PgPool, city: Option<&str>) -> AppResult<Vec<PlaceRow>>
         SELECT c.city, c.country, m.lat AS city_lat, m.lng AS city_lng,
             c.article_count, c.city_authors, c.city_known, c.city_with,
             p.id, p.name, p.category,
-            CASE WHEN s.authors >= $4 THEN place_name_norm(p.name) END AS name_norm,
+            p.name_norm,
             ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng,
             s.authors, s.known, s.with_whom AS "with", s.has_reason, line.line,
             today.status
@@ -433,8 +456,8 @@ async fn place_rows(db: &PgPool, city: Option<&str>) -> AppResult<Vec<PlaceRow>>
         WHERE ST_DistanceSphere(p.geom, ST_SetSRID(ST_MakePoint(m.lng, m.lat), 4326)) <= $5
         ORDER BY c.city_authors DESC, c.city, s.authors DESC, p.id
         "#,
-        city_with = with("a"),
-        place_with = with("v"),
+        city_with = with_sql("a"),
+        place_with = with_sql("v"),
         statuses = fact::statuses_sql(),
     );
     let rows = sqlx::query_as(&sql)
@@ -453,7 +476,7 @@ async fn place_rows(db: &PgPool, city: Option<&str>) -> AppResult<Vec<PlaceRow>>
 
 /// How many of the asked themes a place has, then how many people mention them, summed over the
 /// themes. Places with more go first.
-type Match = (usize, i64);
+pub(super) type Match = (usize, i64);
 
 /// Places with the same season label.
 struct SeasonalGroup<'a> {
@@ -470,7 +493,7 @@ impl<'a> SeasonalGroup<'a> {
     }
 }
 
-fn match_of(themes: &[Theme], asked: impl Fn(&str) -> bool, min_score: i16) -> Match {
+pub(super) fn match_of(themes: &[Theme], asked: impl Fn(&str) -> bool, min_score: i16) -> Match {
     let of_place = themes.iter();
     let asked = of_place.filter(|theme| theme.score >= min_score && asked(&theme.name));
     asked.fold((0, 0), |(count, authors), theme| {
@@ -502,7 +525,7 @@ fn theme_counts(
 /// The chosen list of a view, without facilities: they stay on the later pages and in the search.
 /// `places` are those of one city, the most authors first; `themed` has what the places have of the
 /// asked themes and moves places with more of it up.
-fn choose<'a>(
+pub(super) fn choose<'a>(
     view: View,
     places: &[&'a PlaceRow],
     themed: &HashMap<i32, Match>,
@@ -617,7 +640,7 @@ fn seasonal<'a>(
     groups
 }
 
-fn status(view: View, places: &[&PlaceRow]) -> ViewStatus {
+pub(super) fn status(view: View, places: &[&PlaceRow]) -> ViewStatus {
     let visitable: Vec<_> = places.iter().copied().filter(|p| !p.is_closed()).collect();
     let place_count = choose(view, &visitable, &HashMap::new()).len();
     // Facilities and closed places count here: people wrote enough about the city, also if a list
@@ -814,21 +837,12 @@ pub async fn get_city_picks(
     let ids: HashSet<i32> = shown.iter().chain(of_seasons).map(|p| p.id).collect();
     let ids: Vec<i32> = ids.into_iter().collect();
     let reasons = reasons(db, &ids, view.companion(), &themes).await?;
-    let card = |p: &PlaceRow| CityPlaceItem {
-        id: p.id,
-        name: p.name.clone(),
-        category: p.category.clone(),
-        lat: p.lat,
-        lng: p.lng,
-        author_count: p.authors,
-        line: p.line.clone(),
-        status: p.status.as_ref().map(|Json(status)| status.clone()),
-        reason: reasons.get(&p.id).cloned(),
-        companions: p.companions(),
-        seasons: seasons_of
-            .get(&p.id)
-            .map(|seasons| seasons.iter().map(Season::to_card).collect())
-            .unwrap_or_default(),
+    let card = |p: &PlaceRow| {
+        let seasons = seasons_of.get(&p.id).into_iter().flatten();
+        p.to_card(
+            reasons.get(&p.id).cloned(),
+            seasons.map(Season::to_card).collect(),
+        )
     };
     Ok(CityPicksResponse {
         city: city.to_owned(),
@@ -850,7 +864,7 @@ pub async fn get_city_picks(
 
 /// One line per place, the first by `REASON_ORDER_SQL`: about an asked theme if there is one, of an
 /// article with that companion if there is one. `companions` tells which it is.
-async fn reasons(
+pub(super) async fn reasons(
     db: &PgPool,
     ids: &[i32],
     companion: Option<&str>,

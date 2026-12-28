@@ -29,7 +29,11 @@ pub fn test_config() -> AppConfig {
 }
 
 pub fn app(db: PgPool, config: AppConfig) -> Router {
-    routes::create_router(AppState { db, config })
+    routes::create_router(AppState {
+        db,
+        config,
+        map: Default::default(),
+    })
 }
 
 pub async fn send(app: Router, request: Request<Body>) -> Response<Body> {

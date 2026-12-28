@@ -3,6 +3,7 @@ pub mod auth;
 pub mod bookmark;
 pub mod city;
 pub mod fact;
+pub mod map;
 pub mod oauth;
 pub mod place;
 pub mod report;

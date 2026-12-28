@@ -123,7 +123,7 @@ const CHAINS: [&str; 33] = [
 const MIXED_CATEGORIES: [&str; 2] = ["쇼핑몰", "기타"];
 /// Places of `MIXED_CATEGORIES` that serve a trip and are no reason for one, by a part of the name.
 /// Written like `place_name_norm` does. Not here: "마켓" and "시장", which are sights as often.
-const FACILITIES: [&str; 26] = [
+const FACILITIES: [&str; 58] = [
     // Changing money
     "환전",
     // Groceries and daily needs
@@ -140,6 +140,32 @@ const FACILITIES: [&str; 26] = [
     "세븐일레븐",
     "로손",
     "돈키",
+    // Supermarkets of Europe. Not plain "coop" ("Cooper's", "Coop's") or "aldi" ("KALDI").
+    "migros",
+    "미그로스",
+    "알버트하인",
+    "albertheij",
+    "coopmart",
+    "coopsupermarkt",
+    "carrefour",
+    "카르푸",
+    "까르프",
+    "aldisüd",
+    "슈퍼aldi",
+    "알디",
+    "lidl",
+    "리들",
+    "penny",
+    "sparhrvatska",
+    "conad",
+    "kaufland",
+    "netto",
+    "rema1000",
+    "jumbo",
+    "윰보",
+    "esselunga",
+    "icamaxi",
+    "슈퍼rewe",
     // Medicine and cosmetics
     "약국",
     "드럭스토어",
@@ -147,6 +173,13 @@ const FACILITIES: [&str; 26] = [
     "올리브영",
     "마츠모토키요시",
     "다이코쿠드럭",
+    "dmdrog",
+    "dmdrug",
+    "dm디엠",
+    "dm뉘른베르크",
+    "rossmann",
+    "로스만",
+    "boots",
     // Souvenir shops
     "기념품",
     "gift",
@@ -158,7 +191,10 @@ const FACILITIES: [&str; 26] = [
     "인터컨티넨탈",
 ];
 /// The same at the end of the name only: the bar of a hotel can be a reason to go.
-const FACILITY_ENDINGS: [&str; 2] = ["호텔", "리조트"];
+/// "dm" is a drugstore: not anywhere in a name, as in "landmark".
+const FACILITY_ENDINGS: [&str; 3] = ["호텔", "리조트", "dm"];
+/// At the start of the name only: "Brewery" has it too.
+const FACILITY_STARTS: [&str; 1] = ["rewe"];
 /// Has the name of a facility and is none: a toy shop.
 const NO_FACILITY: &str = "팝마트";
 
@@ -344,7 +380,8 @@ impl PlaceRow {
         MIXED_CATEGORIES.contains(&self.category.as_str())
             && !name.contains(NO_FACILITY)
             && (FACILITIES.iter().any(|part| name.contains(part))
-                || FACILITY_ENDINGS.iter().any(|end| name.ends_with(end)))
+                || FACILITY_ENDINGS.iter().any(|end| name.ends_with(end))
+                || FACILITY_STARTS.iter().any(|start| name.starts_with(start)))
     }
 
     pub(super) fn to_card(

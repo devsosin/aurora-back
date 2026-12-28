@@ -520,6 +520,7 @@ async fn european_shops_are_facilities(db: PgPool) {
         "Esselunga Gignoro",
         "ICA Maxi",
         "부츠(Boots)",
+        "메르카도나",
     ];
     let others = [
         "HEMA",
@@ -535,6 +536,7 @@ async fn european_shops_are_facilities(db: PgPool) {
         "Little Creatures Brewery",
         "Cooper's Alehouse",
         "Coop's Shot Tower",
+        "메르카도 센트럴",
     ];
     let mut named = Vec::new();
     for (id, name) in (1..).zip(others.iter().chain(&shops)) {

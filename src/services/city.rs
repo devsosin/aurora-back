@@ -123,7 +123,7 @@ const CHAINS: [&str; 33] = [
 const MIXED_CATEGORIES: [&str; 2] = ["쇼핑몰", "기타"];
 /// Places of `MIXED_CATEGORIES` that serve a trip and are no reason for one, by a part of the name.
 /// Written like `place_name_norm` does. Not here: "마켓" and "시장", which are sights as often.
-const FACILITIES: [&str; 58] = [
+const FACILITIES: [&str; 59] = [
     // Changing money
     "환전",
     // Groceries and daily needs
@@ -136,6 +136,7 @@ const FACILITIES: [&str; 58] = [
     "로피아",
     "빈땅마켓",
     "mercadona",
+    "메르카도나",
     "고메마켓",
     "세븐일레븐",
     "로손",

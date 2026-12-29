@@ -273,7 +273,13 @@ impl MapIndex {
     async fn load(db: &PgPool) -> AppResult<Self> {
         let cities = listed_cities(db).await?;
         let city_list = cities.iter().map(|rows| overview(rows)).collect();
-        let cities: Vec<City> = cities.into_iter().map(City::new).collect();
+        let centers: Vec<Center> = cities.iter().map(|rows| Center::of(rows)).collect();
+        // The map has no place that is only one of the cities, whichever city's list it is in.
+        let is_a_city = |p: &PlaceRow| centers.iter().any(|city| city.is_only(p));
+        let mut cities: Vec<City> = cities.into_iter().map(City::new).collect();
+        for city in &mut cities {
+            city.places.retain(|p| !is_a_city(p));
+        }
 
         let mut city_of: HashMap<i32, (usize, i64)> = HashMap::new();
         for (position, city) in cities.iter().enumerate() {
@@ -308,7 +314,7 @@ impl MapIndex {
             } else {
                 MIN_AUTHORS
             };
-            p.authors >= min_authors && is_shown(p) && !is_of_rich(p)
+            p.authors >= min_authors && is_shown(p) && !is_of_rich(p) && !is_a_city(p)
         });
 
         let of_cities = cities.iter().flat_map(|city| &city.places);

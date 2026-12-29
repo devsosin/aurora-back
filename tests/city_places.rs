@@ -1126,7 +1126,7 @@ async fn a_thin_city_adds_day_trips_of_three_people(db: PgPool) {
 
 /// The Mont-Saint-Michel, by its ID, is one of the picks of Paris although others have more authors.
 #[sqlx::test(migrations = "./migrations")]
-async fn a_famous_day_trip_takes_the_last_place_of_a_full_list(db: PgPool) {
+async fn a_famous_day_trip_is_added_to_a_full_list(db: PgPool) {
     for id in 1..=20 {
         place(&db, id, &format!("Sight {id}"), "관광명소", 121.0).await;
         visits(&db, id, 9, &["파리"]).await;
@@ -1139,7 +1139,7 @@ async fn a_famous_day_trip_takes_the_last_place_of_a_full_list(db: PgPool) {
     visits(&db, 8765, 9, &["파리", "로마"]).await;
 
     let top = get(&db, "/v1/cities/파리/picks").await;
-    let expected: Vec<i64> = (1..=19).chain([8765]).collect();
+    let expected: Vec<i64> = (1..=20).chain([8765]).collect();
     assert_eq!(ids(&top), expected);
     let mont = find(&top, 8765);
     assert_eq!(mont["authorCount"], 5);
@@ -1148,22 +1148,28 @@ async fn a_famous_day_trip_takes_the_last_place_of_a_full_list(db: PgPool) {
         serde_json::json!({ "distanceKm": 101, "by": ["tour"] })
     );
     let first = get(&db, "/v1/cities/파리/picks?view=first").await;
-    let expected: Vec<i64> = (1..=11).chain([8765]).collect();
+    let expected: Vec<i64> = (1..=12).chain([8765]).collect();
     assert_eq!(ids(&first), expected);
     // The others are not lost, and nobody knows how people get to 101.
     let more = get(&db, "/v1/cities/파리/picks?page=1").await;
-    assert_eq!(ids(&more), [20, 101]);
+    assert_eq!(ids(&more), [101]);
     assert_eq!(find(&more, 101)["dayTrip"].get("by"), None);
 
-    // A list still has five day trips.
-    for (id, lng) in (102..).zip([122.8, 123.1, 123.4, 123.7, 124.0]) {
+    // A list still has five day trips, so it cannot add a sixth.
+    for (id, lng) in (102..).zip([121.6, 122.3, 122.8, 123.1, 123.4]) {
         place(&db, id, &format!("Far {id}"), "관광명소", lng).await;
-        visits(&db, id, 12, &["파리"]).await;
+        visits(&db, id, 20, &["파리"]).await;
     }
     let top = ids(&get(&db, "/v1/cities/파리/picks").await);
     assert_eq!(top.len(), 20);
-    assert_eq!(top[..4], [102, 103, 104, 105]);
-    assert_eq!(top[19], 8765);
+    assert_eq!(top[..5], [102, 103, 104, 105, 106]);
+    assert!(!top.contains(&8765));
+
+    // With more authors it gets in by its own rank and takes a place like any other.
+    visits(&db, 8765, 25, &["파리"]).await;
+    let top = ids(&get(&db, "/v1/cities/파리/picks").await);
+    assert_eq!(top.len(), 20);
+    assert_eq!(top[..5], [8765, 102, 103, 104, 105]);
     assert!(!top.contains(&106));
 }
 

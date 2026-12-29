@@ -28,7 +28,7 @@ use crate::{
 
 /// Authors a place needs in any chosen list; of that companion in a companion view.
 const MIN_PLACE_AUTHORS: i64 = 5;
-/// Longest chosen list.
+/// Longest chosen list, not counting `FAMOUS_DAY_TRIPS` that are added to it.
 const MAX_PICKS: usize = 20;
 /// First visit: share of the city's authors that a place needs.
 const FIRST_VISIT_SHARE: f64 = 0.05;
@@ -141,9 +141,9 @@ const NO_CITIES: [&str; 5] = [
 ];
 
 /// Famous day trips by city and place ID that `top` has in any case, and `first` if they have its
-/// share: the last places give way. Most articles about Europe are about several cities, so those
-/// about one city only name such a sight too rarely. The order and the limits of a list stay as they
-/// are. The number of people counts like that of the other places of the city: in a rich one the
+/// share. Most articles about Europe are about several cities, so those about one city only name such
+/// a sight too rarely. One that does not get in by its own rank is added to the list, which is then
+/// longer than usual: nothing gives way. The order and the limits of day trips stay. The number of people counts like that of the other places of the city: in a rich one the
 /// authors who wrote about this city only (Paris, Rome), in a thin one also those who wrote about
 /// several cities (Seville). No other day trip of a thin city counts the latter.
 const FAMOUS_DAY_TRIPS: [(&str, i32); 4] = [
@@ -936,7 +936,7 @@ fn is_destination(places: &[&PlaceRow]) -> bool {
 }
 
 /// The places that pass the rules of a view, in its order and no more than it shows. In `top` and
-/// `first`, the famous day trips have room before all others.
+/// `first`, the famous day trips that did not get in are added.
 fn pass<'a>(
     view: View,
     places: &[&'a PlaceRow],
@@ -973,14 +973,13 @@ fn pass<'a>(
             .then(a.id.cmp(&b.id))
     });
 
-    let ids = passed.iter().map(|(p, _)| p.id);
-    let ranks: HashMap<i32, usize> = ids.zip(0..).collect();
-    passed.sort_by_key(|(p, _)| !is_sure(p));
-
     let (mut sights, mut food) = (0, 0);
     let mut chains = HashSet::new();
     let mut chosen = Vec::new();
-    for (place, _) in passed {
+    for &(place, _) in &passed {
+        if chosen.len() == MAX_PICKS {
+            break;
+        }
         if place.day_trip_km.is_some() && !has_room_for_trip(&chosen, place) {
             continue;
         }
@@ -1007,10 +1006,16 @@ fn pass<'a>(
             *count += 1;
         }
         chosen.push(place);
-        if chosen.len() == MAX_PICKS {
-            break;
+    }
+    // They take no place of the list above, only room among its day trips.
+    for &(place, _) in passed.iter().filter(|(p, _)| is_sure(p)) {
+        let is_in = chosen.iter().any(|p| p.id == place.id);
+        if !is_in && has_room_for_trip(&chosen, place) {
+            chosen.push(place);
         }
     }
+    let ids = passed.iter().map(|(p, _)| p.id);
+    let ranks: HashMap<i32, usize> = ids.zip(0..).collect();
     chosen.sort_by_key(|p| ranks[&p.id]);
     chosen
 }

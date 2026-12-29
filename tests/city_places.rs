@@ -1123,3 +1123,79 @@ async fn a_thin_city_adds_day_trips_of_three_people(db: PgPool) {
     assert_eq!(toledo["authorCount"], 3);
     assert_eq!(toledo["dayTrip"]["distanceKm"], 71);
 }
+
+/// The Mont-Saint-Michel, by its ID, is one of the picks of Paris although others have more authors.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_famous_day_trip_takes_the_last_place_of_a_full_list(db: PgPool) {
+    for id in 1..=20 {
+        place(&db, id, &format!("Sight {id}"), "관광명소", 121.0).await;
+        visits(&db, id, 9, &["파리"]).await;
+    }
+    for (id, lng) in [(8765, 122.0), (101, 122.5)] {
+        place(&db, id, &format!("Far {id}"), "관광명소", lng).await;
+        visits(&db, id, 5, &["파리"]).await;
+    }
+    // They count no more than for any other place of a rich city.
+    visits(&db, 8765, 9, &["파리", "로마"]).await;
+
+    let top = get(&db, "/v1/cities/파리/picks").await;
+    let expected: Vec<i64> = (1..=19).chain([8765]).collect();
+    assert_eq!(ids(&top), expected);
+    let mont = find(&top, 8765);
+    assert_eq!(mont["authorCount"], 5);
+    assert_eq!(
+        mont["dayTrip"],
+        serde_json::json!({ "distanceKm": 101, "by": ["tour"] })
+    );
+    let first = get(&db, "/v1/cities/파리/picks?view=first").await;
+    let expected: Vec<i64> = (1..=11).chain([8765]).collect();
+    assert_eq!(ids(&first), expected);
+    // The others are not lost, and nobody knows how people get to 101.
+    let more = get(&db, "/v1/cities/파리/picks?page=1").await;
+    assert_eq!(ids(&more), [20, 101]);
+    assert_eq!(find(&more, 101)["dayTrip"].get("by"), None);
+
+    // A list still has five day trips.
+    for (id, lng) in (102..).zip([122.8, 123.1, 123.4, 123.7, 124.0]) {
+        place(&db, id, &format!("Far {id}"), "관광명소", lng).await;
+        visits(&db, id, 12, &["파리"]).await;
+    }
+    let top = ids(&get(&db, "/v1/cities/파리/picks").await);
+    assert_eq!(top.len(), 20);
+    assert_eq!(top[..4], [102, 103, 104, 105]);
+    assert_eq!(top[19], 8765);
+    assert!(!top.contains(&106));
+}
+
+/// The bridge of Ronda has the authors of all articles about Seville, like the sights of the city.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_famous_day_trip_of_a_thin_city_counts_articles_about_several_cities(db: PgPool) {
+    for id in 1..=3 {
+        place(&db, id, &format!("Sight {id}"), "관광명소", 121.0).await;
+        visits(&db, id, 6, &["세비야"]).await;
+    }
+    for (id, lng) in [(8864, 122.0), (101, 122.5)] {
+        place(&db, id, &format!("Far {id}"), "관광명소", lng).await;
+        visits(&db, id, 1, &["세비야"]).await;
+        visits(&db, id, 4, &["세비야", "마드리드"]).await;
+    }
+    let top = get(&db, "/v1/cities/세비야/picks").await;
+    assert_eq!(ids(&top), [1, 2, 3, 8864]);
+    assert_eq!(find(&top, 8864)["authorCount"], 4);
+    assert_eq!(
+        find(&top, 8864)["dayTrip"]["by"],
+        serde_json::json!(["tour", "car"])
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_name_of_a_town_is_only_on_the_later_pages(db: PgPool) {
+    seed(&db).await;
+    place(&db, 10, "벳푸", "관광명소", 121.5).await;
+    place(&db, 11, "벳푸타워", "관광명소", 121.5).await;
+    visits(&db, 10, 20, &["타이베이"]).await;
+    visits(&db, 11, 20, &["타이베이"]).await;
+    let top = ids(&picks(&db, "").await);
+    assert!(top.contains(&11) && !top.contains(&10));
+    assert_eq!(ids(&picks(&db, "page=1").await), [10]);
+}

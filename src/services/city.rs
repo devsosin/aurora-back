@@ -140,6 +140,48 @@ const NO_CITIES: [&str; 5] = [
     "단수이",
 ];
 
+/// Famous day trips by city and place ID that `top` has in any case, and `first` if they have its
+/// share: the last places give way. Most articles about Europe are about several cities, so those
+/// about one city only name such a sight too rarely. The order and the limits of a list stay as they
+/// are. The number of people counts like that of the other places of the city: in a rich one the
+/// authors who wrote about this city only (Paris, Rome), in a thin one also those who wrote about
+/// several cities (Seville). No other day trip of a thin city counts the latter.
+const FAMOUS_DAY_TRIPS: [(&str, i32); 4] = [
+    ("파리", 8765),   // 몽생미셸
+    ("로마", 10863),  // 폼페이
+    ("로마", 10865),  // 포지타노
+    ("세비야", 8864), // 누에보다리, the main sight of 론다
+];
+
+/// How people get to a day trip, by place ID: the most usual way first, at most two of "tour", "car",
+/// "train" and "bus". Read by hand in the lines about the place and the summaries of the articles.
+/// The number is how many authors at least say so. It leaves out tours that are only something to do
+/// there: a jeep, whale sharks, a cruise, hopping between islands. Not here = unknown.
+const WAYS_THERE: [(i32, &[&str]); 18] = [
+    (3124, &["tour"]),        // 담넌사두억: 6
+    (3105, &["tour"]),        // 위험한 기찻길 시장: 6
+    (590, &["tour"]),         // 아유타야: 5
+    (5503, &["tour"]),        // 렘뿌양 사원: 7
+    (5467, &["tour"]),        // 바투르 산: 5, at sunrise or sunset
+    (959, &["tour"]),         // 오슬롭: 4
+    (4231, &["tour"]),        // 하롱베이: 7
+    (917, &["tour"]),         // 초콜릿힐: 9
+    (3748, &["tour"]),        // 피피섬: 6
+    (10776, &["tour"]),       // 블루마운틴 국립공원: 3
+    (308, &["tour"]),         // 유후인: 7
+    (4306, &["tour"]),        // 판랑 탄욜리 사막: 16
+    (1779, &["tour", "car"]), // 흰수염폭포: 4, by car 4 for all of 비에이
+    (2348, &["tour", "car"]), // 청의 호수: 2, by car the same 4; confirmed by the owner
+    (8765, &["tour"]),        // 몽생미셸: 7
+    (10863, &["tour"]),       // 폼페이: 5
+    (10865, &["tour"]),       // 포지타노: 5
+    (8864, &["tour", "car"]), // 누에보다리: owner
+];
+
+/// Towns that are stored as a place next to their own sights, by name. They are in no chosen list,
+/// but on the later pages and in the search.
+const TOWNS: [&str; 1] = ["벳푸"];
+
 /// Shops with many branches: a list shows one of them. Written like `place_name_norm` does.
 const CHAINS: [&str; 33] = [
     "돈키",
@@ -483,6 +525,15 @@ impl PlaceRow {
         self.is_thin && self.name == self.city
     }
 
+    /// Whether it is only the name of a town whose sights are places too.
+    fn is_town(&self) -> bool {
+        TOWNS.contains(&self.name.as_str())
+    }
+
+    fn is_famous_day_trip(&self) -> bool {
+        FAMOUS_DAY_TRIPS.contains(&(self.city.as_str(), self.id))
+    }
+
     pub(super) fn to_card(
         &self,
         reason: Option<PlaceReason>,
@@ -502,9 +553,15 @@ impl PlaceRow {
             seasons,
             day_trip: self.day_trip_km.map(|km| DayTrip {
                 distance_km: km.round() as i64,
+                by: way_there(self.id),
             }),
         }
     }
+}
+
+fn way_there(place_id: i32) -> Option<&'static [&'static str]> {
+    let mut ways = WAYS_THERE.into_iter();
+    ways.find(|(id, _)| *id == place_id).map(|(_, by)| by)
 }
 
 pub(super) fn spellings() -> (Vec<&'static str>, Vec<&'static str>) {
@@ -619,7 +676,7 @@ fn is_open(rows: &[PlaceRow]) -> bool {
 /// places.
 /// With `others`, for thin cities: counts articles about several cities too, and leaves out those
 /// other cities. The middle of a city and its day trips always come from the articles about that
-/// city only.
+/// city only, except `FAMOUS_DAY_TRIPS`.
 /// Sorted by city, then by authors. Sorting by the rules of a language would take half of the time
 /// for all cities, hence "C".
 async fn place_rows(
@@ -636,6 +693,7 @@ async fn place_rows(
     } else {
         "SELECT a.city[1] AS name WHERE cardinality(a.city) = 1"
     };
+    let (famous_of, famous): (Vec<&str>, Vec<i32>) = FAMOUS_DAY_TRIPS.into_iter().unzip();
     let sql = format!(
         r#"
         WITH article AS MATERIALIZED (
@@ -691,6 +749,7 @@ async fn place_rows(
             FROM visit v
             JOIN way ON way.city = v.city AND way.place_id = v.place_id
             WHERE v.is_only OR way.metres <= $5
+                OR (v.city, v.place_id) IN (SELECT * FROM unnest($16::text[], $17::int[]))
             GROUP BY v.city, v.place_id, way.metres
         )
         SELECT c.city, c.country, m.lat AS city_lat, m.lng AS city_lng,
@@ -715,7 +774,7 @@ async fn place_rows(
             s.own_authors >= $4 AND s.metres <= $12
             OR $8 AND s.own_authors >= $13 AND s.own_authors >= $14 * c.own_authors
                 AND s.metres <= $15
-        )
+        ) OR (c.city, p.id) IN (SELECT * FROM unnest($16::text[], $17::int[]))
         ORDER BY c.city_authors DESC, c.city, s.authors DESC, p.id
         "#,
         city_with = with_sql("a"),
@@ -737,7 +796,9 @@ async fn place_rows(
         .bind(DAY_TRIP_RADIUS_M)
         .bind(THIN_DAY_TRIP_AUTHORS)
         .bind(THIN_DAY_TRIP_SHARE)
-        .bind(THIN_DAY_TRIP_RADIUS_M);
+        .bind(THIN_DAY_TRIP_RADIUS_M)
+        .bind(famous_of)
+        .bind(famous);
     let rows = if is_thin {
         // Postgres expects far too many rows and would compile the query, which takes most of the
         // time.
@@ -803,7 +864,8 @@ fn theme_counts(
     theme::THEMES.map(count).into()
 }
 
-/// The chosen list of a view, without facilities: they stay on the later pages and in the search.
+/// The chosen list of a view, without facilities and towns: they stay on the later pages and in the
+/// search.
 /// `places` are those of one city, the most authors first; `themed` has what the places have of the
 /// asked themes and moves places with more of it up. In `top` of a thin city, places with fewer
 /// authors follow when the list is short. Its day trips follow also when it is not.
@@ -815,7 +877,7 @@ pub(super) fn choose<'a>(
     let places: Vec<_> = places
         .iter()
         .copied()
-        .filter(|p| !p.is_facility() && !p.is_own_city())
+        .filter(|p| !p.is_facility() && !p.is_own_city() && !p.is_town())
         .collect();
     let mut chosen = pass(view, &places, themed, MIN_PLACE_AUTHORS);
     let is_thin = places.first().is_some_and(|p| p.is_thin);
@@ -870,16 +932,18 @@ fn is_destination(places: &[&PlaceRow]) -> bool {
     !NO_CITIES.contains(&city) && places.iter().any(is_reason)
 }
 
-/// The places that pass the rules of a view, in its order and no more than it shows.
+/// The places that pass the rules of a view, in its order and no more than it shows. In `top` and
+/// `first`, the famous day trips have room before all others.
 fn pass<'a>(
     view: View,
     places: &[&'a PlaceRow],
     themed: &HashMap<i32, Match>,
     min_authors: i64,
 ) -> Vec<&'a PlaceRow> {
+    let is_sure = |p: &PlaceRow| matches!(view, View::Top | View::First) && p.is_famous_day_trip();
     let mut passed: Vec<(&PlaceRow, f64)> = places
         .iter()
-        .filter(|p| p.has_reason && p.authors >= min_authors)
+        .filter(|p| p.has_reason && (p.authors >= min_authors || is_sure(p)))
         .filter_map(|p| {
             let score = match view {
                 View::Top => p.authors as f64,
@@ -905,6 +969,10 @@ fn pass<'a>(
             .then(of_view(b).cmp(&of_view(a)))
             .then(a.id.cmp(&b.id))
     });
+
+    let ids = passed.iter().map(|(p, _)| p.id);
+    let ranks: HashMap<i32, usize> = ids.zip(0..).collect();
+    passed.sort_by_key(|(p, _)| !is_sure(p));
 
     let (mut sights, mut food) = (0, 0);
     let mut chains = HashSet::new();
@@ -940,6 +1008,7 @@ fn pass<'a>(
             break;
         }
     }
+    chosen.sort_by_key(|p| ranks[&p.id]);
     chosen
 }
 

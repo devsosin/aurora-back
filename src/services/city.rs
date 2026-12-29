@@ -154,10 +154,11 @@ const FAMOUS_DAY_TRIPS: [(&str, i32); 4] = [
 ];
 
 /// How people get to a day trip, by place ID: the most usual way first, at most two of "tour", "car",
-/// "train" and "bus". Read by hand in the lines about the place and the summaries of the articles.
-/// The number is how many authors at least say so. It leaves out tours that are only something to do
-/// there: a jeep, whale sharks, a cruise, hopping between islands. Not here = unknown.
-const WAYS_THERE: [(i32, &[&str]); 18] = [
+/// "train" and "bus". Not here = unknown. Read by hand in the lines about the place and the summaries
+/// of the articles. The source is how many authors at least say so about the place, "area" with the
+/// number for the whole area where the place is, or the owner. It leaves out tours that are only
+/// something to do there: a jeep, whale sharks, a cruise, hopping between islands.
+const WAYS_THERE: [(i32, &[&str]); 20] = [
     (3124, &["tour"]),        // 담넌사두억: 6
     (3105, &["tour"]),        // 위험한 기찻길 시장: 6
     (590, &["tour"]),         // 아유타야: 5
@@ -169,12 +170,14 @@ const WAYS_THERE: [(i32, &[&str]); 18] = [
     (3748, &["tour"]),        // 피피섬: 6
     (10776, &["tour"]),       // 블루마운틴 국립공원: 3
     (308, &["tour"]),         // 유후인: 7
+    (542, &["tour"]),         // 킨린코 호수: area 23 (유후인)
+    (1681, &["tour"]),        // 유후인 유노츠보 거리: area 23 (유후인)
     (4306, &["tour"]),        // 판랑 탄욜리 사막: 16
-    (1779, &["tour", "car"]), // 흰수염폭포: 4, by car 4 for all of 비에이
-    (2348, &["tour", "car"]), // 청의 호수: 2, by car the same 4; confirmed by the owner
-    (8765, &["tour"]),        // 몽생미셸: 7
-    (10863, &["tour"]),       // 폼페이: 5
-    (10865, &["tour"]),       // 포지타노: 5
+    (1779, &["tour", "car"]), // 흰수염폭포: tour 4, car area 4 (비에이)
+    (2348, &["tour", "car"]), // 청의 호수: tour 2, car area 4 (비에이)
+    (8765, &["tour"]),        // 몽생미셸: 7, and the owner
+    (10863, &["tour"]),       // 폼페이: 5, and the owner
+    (10865, &["tour"]),       // 포지타노: 5, and the owner
     (8864, &["tour", "car"]), // 누에보다리: owner
 ];
 
@@ -1525,4 +1528,22 @@ pub(crate) fn check_companion(companion: Option<&str>) -> AppResult<()> {
 
 fn unknown_city(city: &str) -> AppError {
     AppError::NotFound(format!("도시 {city}를 찾을 수 없습니다."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_place_has_one_or_two_known_ways_there() {
+        let ids: HashSet<i32> = WAYS_THERE.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids.len(), WAYS_THERE.len());
+        for (id, by) in WAYS_THERE {
+            let is_known = |way: &&str| ["tour", "car", "train", "bus"].contains(way);
+            assert!(
+                (1..=2).contains(&by.len()) && by.iter().all(is_known),
+                "{id}"
+            );
+        }
+    }
 }

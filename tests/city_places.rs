@@ -1199,3 +1199,21 @@ async fn the_name_of_a_town_is_only_on_the_later_pages(db: PgPool) {
     assert!(top.contains(&11) && !top.contains(&10));
     assert_eq!(ids(&picks(&db, "page=1").await), [10]);
 }
+
+/// The lake and the street of Yufuin: people name the tour for the area and not for each of them.
+#[sqlx::test(migrations = "./migrations")]
+async fn sights_of_one_area_have_the_way_to_the_area(db: PgPool) {
+    for id in 1..=8 {
+        place(&db, id, &format!("Sight {id}"), "관광명소", 121.0).await;
+        visits(&db, id, 9, &["후쿠오카"]).await;
+    }
+    for (id, lng) in [(542, 122.0), (1681, 122.01), (101, 122.5)] {
+        place(&db, id, &format!("Far {id}"), "관광명소", lng).await;
+        visits(&db, id, 6, &["후쿠오카"]).await;
+    }
+    let top = get(&db, "/v1/cities/후쿠오카/picks").await;
+    let by = |id| find(&top, id)["dayTrip"].get("by").cloned();
+    assert_eq!(by(542), Some(serde_json::json!(["tour"])));
+    assert_eq!(by(1681), Some(serde_json::json!(["tour"])));
+    assert_eq!(by(101), None);
+}

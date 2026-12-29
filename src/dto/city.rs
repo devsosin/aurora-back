@@ -125,6 +125,20 @@ pub struct CityPlaceItem {
     pub companions: Vec<CompanionStat>,
     /// In the order of the year. Empty for most places
     pub seasons: Vec<PlaceSeason>,
+    /// Only there for a sight outside of the city that its travellers go to for a day
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day_trip: Option<DayTrip>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DayTrip {
+    /// From the middle of the city, in a straight line
+    pub distance_km: i64,
+    /// How people get there, the most usual way first: at most two of "tour", "car", "train" and
+    /// "bus". Not there when unknown
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by: Option<&'static [&'static str]>,
 }
 
 /// A time of the year at which a place is best

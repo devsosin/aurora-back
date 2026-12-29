@@ -9,8 +9,8 @@ use sqlx::{types::Json, FromRow, PgPool};
 use crate::{
     dto::city::{
         CityOverviewItem, CityPicksQuery, CityPicksResponse, CityPlaceItem, CityRouteItem,
-        CityRoutesQuery, CityRoutesResponse, ClosedReason, CompanionStat, PlaceReason, PlaceSeason,
-        RouteStop, SeasonalPlaces, StopPlace, ThemeCount, ViewStatus,
+        CityRoutesQuery, CityRoutesResponse, ClosedReason, CompanionStat, DayTrip, PlaceReason,
+        PlaceSeason, RouteStop, SeasonalPlaces, StopPlace, ThemeCount, ViewStatus,
     },
     dto::place::{PlaceInCity, PlaceStatus, StatusKind},
     error::{AppError, AppResult},
@@ -42,12 +42,27 @@ const MIN_VIEW_AUTHORS: i64 = 25;
 const MIN_VIEW_PLACES: usize = 8;
 /// Authors a place needs to fill the chosen list of a thin city.
 const MIN_FILL_AUTHORS: i64 = 2;
-/// Places farther from the middle of the city are day trips.
+/// Places farther from the middle of the city are none of its own. Its lists have them only as day
+/// trips.
 pub(super) const CITY_RADIUS_M: f64 = 40_000.0;
 /// The same for a main sight: one that this share of the authors who wrote about this city only
 /// name, and no fewer than `MIN_PLACE_AUTHORS`. Such a sight stays also when another city is nearer.
 const MAIN_SIGHT_RADIUS_M: f64 = 100_000.0;
 const MAIN_SIGHT_SHARE: f64 = 0.25;
+/// A day trip is a sight that `MIN_PLACE_AUTHORS` authors who wrote about this city only name: those
+/// of a tour through several cities may just pass through. The farthest one is Mont-Saint-Michel, at
+/// 283 km from Paris; behind it are places of another trip.
+const DAY_TRIP_RADIUS_M: f64 = 300_000.0;
+/// The same for a thin city, where fewer authors are enough if they are this share. So few say less,
+/// hence the shorter way.
+const THIN_DAY_TRIP_AUTHORS: i64 = 3;
+const THIN_DAY_TRIP_SHARE: f64 = 0.1;
+const THIN_DAY_TRIP_RADIUS_M: f64 = 150_000.0;
+/// Longest part of a chosen list that is day trips: the city itself stays in front.
+const MAX_DAY_TRIPS: usize = 5;
+/// Day trips this close to each other are one trip, of which a list shows only so many places.
+const SAME_TRIP_KM: f64 = 10.0;
+const MAX_OF_SAME_TRIP: usize = 2;
 /// Places with a season label that a city needs before it shows them by season.
 const MIN_SEASONAL_PLACES: usize = 2;
 /// Known places that make an article a route.
@@ -397,6 +412,8 @@ pub(super) struct PlaceRow {
     pub(super) is_thin: bool,
     /// Whether so many go there that it belongs to the city from farther away (`MAIN_SIGHT_SHARE`)
     pub(super) is_main_sight: bool,
+    /// How far a day trip is from the middle of the city. None for the places of the city itself
+    pub(super) day_trip_km: Option<f64>,
 }
 
 impl PlaceRow {
@@ -433,6 +450,11 @@ impl PlaceRow {
         self.status
             .as_ref()
             .is_some_and(|status| status.kind == StatusKind::Closed)
+    }
+
+    /// Whether it is a place of the city, and not only one that its travellers go to for a day.
+    pub(super) fn is_of_city(&self) -> bool {
+        self.day_trip_km.is_none() || self.is_main_sight
     }
 
     fn is_sight(&self) -> bool {
@@ -478,6 +500,9 @@ impl PlaceRow {
             reason,
             companions: self.companions(),
             seasons,
+            day_trip: self.day_trip_km.map(|km| DayTrip {
+                distance_km: km.round() as i64,
+            }),
         }
     }
 }
@@ -559,13 +584,16 @@ async fn rows_of_city(db: &PgPool, map: &MapCache, city: &str) -> AppResult<Vec<
     Ok(rows)
 }
 
-/// Takes the places out of a thin city that are nearer to another one, except its main sights.
+/// Takes the places out of a thin city that are nearer to another one, except its main sights and
+/// day trips.
 fn leave_to_nearer(rows: &mut Vec<PlaceRow>, centers: &[Center]) {
     rows.retain(|p| {
         let to = |lat, lng| distance_km((lat, lng), (p.lat, p.lng));
         let to_city = to(p.city_lat, p.city_lng);
         let mut others = centers.iter().filter(|other| other.name != p.city);
-        p.is_main_sight || others.all(|other| to(other.lat, other.lng) >= to_city)
+        p.is_main_sight
+            || p.day_trip_km.is_some()
+            || others.all(|other| to(other.lat, other.lng) >= to_city)
     });
 }
 
@@ -586,10 +614,12 @@ fn is_open(rows: &[PlaceRow]) -> bool {
     status(View::Top, &places).open
 }
 
-/// The places within reach of a city, or of every city with enough authors for a list. Counts
-/// articles about that city only, and people instead of articles, after merging places.
+/// The places within reach of a city and its day trips, or those of every city with enough authors
+/// for a list. Counts articles about that city only, and people instead of articles, after merging
+/// places.
 /// With `others`, for thin cities: counts articles about several cities too, and leaves out those
-/// other cities. The middle of a city always comes from the articles about that city only.
+/// other cities. The middle of a city and its day trips always come from the articles about that
+/// city only.
 /// Sorted by city, then by authors. Sorting by the rules of a language would take half of the time
 /// for all cities, hence "C".
 async fn place_rows(
@@ -645,15 +675,23 @@ async fn place_rows(
             FROM visit v JOIN tb_place p ON p.id = v.place_id
             WHERE v.is_only
             GROUP BY v.city
-        ), stat AS (
+        ), way AS MATERIALIZED (
             SELECT v.city, v.place_id,
+                ST_DistanceSphere(p.geom, ST_SetSRID(ST_MakePoint(m.lng, m.lat), 4326)) AS metres
+            FROM (SELECT DISTINCT city, place_id FROM visit) AS v
+            JOIN middle m ON m.city = v.city
+            JOIN tb_place p ON p.id = v.place_id
+        ), stat AS (
+            SELECT v.city, v.place_id, way.metres,
                 count(DISTINCT v.author) AS authors,
                 count(DISTINCT v.author) FILTER (WHERE v.is_only) AS own_authors,
                 count(DISTINCT v.author) FILTER (WHERE v.known) AS known,
                 {place_with} AS with_whom,
                 COALESCE(bool_or(v.has_reason), FALSE) AS has_reason
             FROM visit v
-            GROUP BY v.city, v.place_id
+            JOIN way ON way.city = v.city AND way.place_id = v.place_id
+            WHERE v.is_only OR way.metres <= $5
+            GROUP BY v.city, v.place_id, way.metres
         )
         SELECT c.city, c.country, m.lat AS city_lat, m.lng AS city_lng,
             c.article_count, c.city_authors, c.city_known, c.city_with,
@@ -661,7 +699,8 @@ async fn place_rows(
             p.name_norm,
             ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng,
             s.authors, s.known, s.with_whom AS "with", s.has_reason, line.line,
-            today.status, $8 AS is_thin, main.is_main_sight
+            today.status, $8 AS is_thin, main.is_main_sight,
+            CASE WHEN s.metres > $5 THEN s.metres / 1000 END AS day_trip_km
         FROM stat s
         JOIN city c ON c.city = s.city
         JOIN middle m ON m.city = s.city
@@ -669,11 +708,14 @@ async fn place_rows(
         LEFT JOIN {PLACE_LINES_SQL} AS line ON line.place_id = p.id
         LEFT JOIN {statuses} AS today ON today.place_id = p.id
         CROSS JOIN LATERAL (
-            SELECT p.category = ANY($9) AND s.own_authors >= $4
+            SELECT p.category = ANY($9) AND s.own_authors >= $4 AND s.metres <= $11
                 AND s.own_authors >= $10 * c.own_authors AS is_main_sight
         ) AS main
-        WHERE ST_DistanceSphere(p.geom, ST_SetSRID(ST_MakePoint(m.lng, m.lat), 4326))
-            <= CASE WHEN main.is_main_sight THEN $11 ELSE $5 END
+        WHERE s.metres <= $5 OR p.category = ANY($9) AND (
+            s.own_authors >= $4 AND s.metres <= $12
+            OR $8 AND s.own_authors >= $13 AND s.own_authors >= $14 * c.own_authors
+                AND s.metres <= $15
+        )
         ORDER BY c.city_authors DESC, c.city, s.authors DESC, p.id
         "#,
         city_with = with_sql("a"),
@@ -691,7 +733,11 @@ async fn place_rows(
         .bind(is_thin)
         .bind(&SIGHT_CATEGORIES[..])
         .bind(MAIN_SIGHT_SHARE)
-        .bind(MAIN_SIGHT_RADIUS_M);
+        .bind(MAIN_SIGHT_RADIUS_M)
+        .bind(DAY_TRIP_RADIUS_M)
+        .bind(THIN_DAY_TRIP_AUTHORS)
+        .bind(THIN_DAY_TRIP_SHARE)
+        .bind(THIN_DAY_TRIP_RADIUS_M);
     let rows = if is_thin {
         // Postgres expects far too many rows and would compile the query, which takes most of the
         // time.
@@ -760,7 +806,7 @@ fn theme_counts(
 /// The chosen list of a view, without facilities: they stay on the later pages and in the search.
 /// `places` are those of one city, the most authors first; `themed` has what the places have of the
 /// asked themes and moves places with more of it up. In `top` of a thin city, places with fewer
-/// authors follow when the list is short.
+/// authors follow when the list is short. Its day trips follow also when it is not.
 pub(super) fn choose<'a>(
     view: View,
     places: &[&'a PlaceRow],
@@ -773,17 +819,33 @@ pub(super) fn choose<'a>(
         .collect();
     let mut chosen = pass(view, &places, themed, MIN_PLACE_AUTHORS);
     let is_thin = places.first().is_some_and(|p| p.is_thin);
-    if view == View::Top && is_thin && chosen.len() < MIN_VIEW_PLACES {
+    if view == View::Top && is_thin {
         for place in pass(view, &places, themed, MIN_FILL_AUTHORS) {
             let is_same = |other: &&PlaceRow| {
                 other.id == place.id || (place.chain().is_some() && other.chain() == place.chain())
             };
-            if chosen.len() < MIN_VIEW_PLACES && !chosen.iter().any(is_same) {
+            let is_day_trip = place.day_trip_km.is_some();
+            let has_room = if is_day_trip {
+                chosen.len() < MAX_PICKS && has_room_for_trip(&chosen, place)
+            } else {
+                let of_city = chosen.iter().filter(|p| p.day_trip_km.is_none());
+                of_city.count() < MIN_VIEW_PLACES && chosen.len() < MAX_PICKS
+            };
+            if has_room && !chosen.iter().any(is_same) {
                 chosen.push(place);
             }
         }
     }
     chosen
+}
+
+/// Whether a list may have this day trip next to those that it has.
+fn has_room_for_trip(chosen: &[&PlaceRow], place: &PlaceRow) -> bool {
+    let trips = chosen.iter().filter(|p| p.day_trip_km.is_some());
+    let is_same_trip = |other: &&&PlaceRow| {
+        distance_km((other.lat, other.lng), (place.lat, place.lng)) <= SAME_TRIP_KM
+    };
+    trips.clone().count() < MAX_DAY_TRIPS && trips.filter(is_same_trip).count() < MAX_OF_SAME_TRIP
 }
 
 /// Whether a thin city is one to choose: with a sight that enough people name.
@@ -798,6 +860,7 @@ fn is_destination(places: &[&PlaceRow]) -> bool {
     };
     let is_reason = |p: &&PlaceRow| {
         p.is_sight()
+            && p.is_of_city()
             && p.has_reason
             && p.authors >= min_authors
             && !p.is_closed()
@@ -847,6 +910,9 @@ fn pass<'a>(
     let mut chains = HashSet::new();
     let mut chosen = Vec::new();
     for (place, _) in passed {
+        if place.day_trip_km.is_some() && !has_room_for_trip(&chosen, place) {
+            continue;
+        }
         // First visit: a number of sights, a few places to eat, nothing else.
         let mut slot = None;
         if view == View::First {
@@ -914,8 +980,9 @@ pub(super) fn status(view: View, places: &[&PlaceRow]) -> ViewStatus {
     let visitable: Vec<_> = places.iter().copied().filter(|p| !p.is_closed()).collect();
     let place_count = choose(view, &visitable, &HashMap::new()).len();
     // Facilities and closed places count here: people wrote enough about the city, also if a list
-    // gets a bit shorter.
-    let passed = pass(view, places, &HashMap::new(), MIN_PLACE_AUTHORS).len();
+    // gets a bit shorter. Day trips do not count: they are no reason to choose the city.
+    let of_city: Vec<_> = places.iter().copied().filter(|p| p.is_of_city()).collect();
+    let passed = pass(view, &of_city, &HashMap::new(), MIN_PLACE_AUTHORS).len();
     let is_thin_top = view == View::Top && places.first().is_some_and(|p| p.is_thin);
     let author_count = places.first().map_or(0, |p| match view {
         View::With(who) => p.city_with[who],
@@ -1209,7 +1276,7 @@ pub async fn place_in_city(
     .context("장소의 도시 조회 중 오류가 발생했습니다.")?;
     let Some(city) = city else { return Ok(None) };
     let rows = rows_of_city(db, map, &city).await?;
-    let row = rows.iter().find(|p| p.id == kept_id);
+    let row = rows.iter().find(|p| p.id == kept_id && p.is_of_city());
     Ok(row.map(|p| PlaceInCity {
         city,
         author_count: p.authors,

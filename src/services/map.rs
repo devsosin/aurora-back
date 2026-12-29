@@ -189,7 +189,8 @@ struct City {
     /// Whether only few articles are about it. Its places keep their name, but are ranked among
     /// `others`, with all people who wrote about them
     is_thin: bool,
-    /// Places that a list may show, the most authors first
+    /// Places that a list may show, the most authors first. Without day trips: on the map they
+    /// belong to the area that they are in
     places: Vec<PlaceRow>,
     open_views: Vec<View>,
 }
@@ -375,7 +376,10 @@ impl City {
             lat,
             lng,
             is_thin: rows[0].is_thin,
-            places: rows.into_iter().filter(is_shown).collect(),
+            places: rows
+                .into_iter()
+                .filter(|p| p.is_of_city() && is_shown(p))
+                .collect(),
             open_views,
         }
     }
@@ -488,7 +492,7 @@ async fn all_places(db: &PgPool, regions: &[Region]) -> AppResult<Vec<PlaceRow>>
             '{{}}'::bigint[] AS city_with,
             p.id, p.name, p.category, p.name_norm, ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng,
             s.authors, s.known, s.with_whom AS "with", s.has_reason, line.line, today.status,
-            FALSE AS is_thin, FALSE AS is_main_sight
+            FALSE AS is_thin, FALSE AS is_main_sight, NULL::float8 AS day_trip_km
         FROM stat s
         JOIN tb_place p ON p.id = s.place_id
         LEFT JOIN {PLACE_LINES_SQL} AS line ON line.place_id = p.id

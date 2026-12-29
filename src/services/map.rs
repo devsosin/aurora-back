@@ -14,14 +14,15 @@ use tokio::sync::Mutex;
 
 use crate::{
     dto::{
-        city::PlaceSeason,
+        city::{CityOverviewItem, PlaceSeason},
         map::{MapCenter, MapPicksQuery, MapPicksResponse, MapPlaceItem, PicksBounds},
     },
     error::{AppError, AppResult},
     services::{
         city::{
-            choose, match_of, place_rows, reasons, spellings, status, with_sql, Match, PlaceRow,
-            View, AUTHOR_SQL, CITY_RADIUS_M, COMPANIONS_SQL, COMPANION_KNOWN_SQL, SIGHT_CATEGORIES,
+            choose, listed_cities, match_of, overview, reasons, spellings, status, with_sql, Match,
+            PlaceRow, RichCity, View, AUTHOR_SQL, CITY_RADIUS_M, COMPANIONS_SQL,
+            COMPANION_KNOWN_SQL, SIGHT_CATEGORIES,
         },
         fact,
         place::PLACE_LINES_SQL,
@@ -37,7 +38,7 @@ pub const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// Authors a place needs.
 const MIN_AUTHORS: i64 = 2;
-/// The same for a sight away from the cities: few people write about those regions.
+/// The same for a sight away from the rich cities: few people write about those regions.
 const MIN_AUTHORS_REMOTE_SIGHT: i64 = 1;
 /// An article counts for a sight this close to a city that it is about: farther than a day trip,
 /// which can be 280 km (Mont-Saint-Michel).
@@ -159,7 +160,7 @@ fn power_of_two(side: f64, parts: i32) -> f64 {
     2f64.powi(side.max(MIN_SIDE).log2().floor() as i32 - parts)
 }
 
-fn distance_km(a: (f64, f64), b: (f64, f64)) -> f64 {
+pub(super) fn distance_km(a: (f64, f64), b: (f64, f64)) -> f64 {
     let (a_lat, b_lat) = (a.0.to_radians(), b.0.to_radians());
     let lat = ((b_lat - a_lat) / 2.0).sin().powi(2);
     let lng = ((b.1 - a.1).to_radians() / 2.0).sin().powi(2);
@@ -185,6 +186,9 @@ struct City {
     name: String,
     lat: f64,
     lng: f64,
+    /// Whether only few articles are about it. Its places keep their name, but are ranked among
+    /// `others`, with all people who wrote about them
+    is_thin: bool,
     /// Places that a list may show, the most authors first
     places: Vec<PlaceRow>,
     open_views: Vec<View>,
@@ -193,10 +197,12 @@ struct City {
 /// Everything about the places that does not depend on the question.
 struct MapIndex {
     cities: Vec<City>,
+    /// `cities` as the list of cities shows them
+    city_list: Vec<CityOverviewItem>,
     /// The city of a place, as a position in `cities`. Places within reach of two cities belong to
-    /// the one whose articles name them most
+    /// the one whose articles name them most, but never to a thin one instead of a rich one
     city_of: HashMap<i32, usize>,
-    /// Places without a city
+    /// Places without a rich city
     others: Vec<PlaceRow>,
     regions: Vec<Region>,
     themes: HashMap<i32, Vec<Theme>>,
@@ -228,6 +234,22 @@ impl MapCache {
         self.refresh(db).await
     }
 
+    pub(super) async fn city_list(&self, db: &PgPool) -> AppResult<Vec<CityOverviewItem>> {
+        Ok(self.get(db).await?.city_list.clone())
+    }
+
+    /// The cities that have enough articles of their own.
+    pub(super) async fn rich_cities(&self, db: &PgPool) -> AppResult<Vec<RichCity>> {
+        let index = self.get(db).await?;
+        let rich = index.cities.iter().filter(|city| !city.is_thin);
+        let rich = rich.map(|city| RichCity {
+            name: city.name.clone(),
+            lat: city.lat,
+            lng: city.lng,
+        });
+        Ok(rich.collect())
+    }
+
     async fn refresh(&self, db: &PgPool) -> AppResult<Arc<MapIndex>> {
         let index = Arc::new(MapIndex::load(db).await?);
         *self.index.write().expect("no holder panics") = Some(index.clone());
@@ -249,20 +271,16 @@ pub async fn keep_fresh(db: PgPool, cache: Arc<MapCache>) {
 
 impl MapIndex {
     async fn load(db: &PgPool) -> AppResult<Self> {
-        let mut by_city: Vec<Vec<PlaceRow>> = Vec::new();
-        for row in place_rows(db, None).await? {
-            match by_city.last_mut() {
-                Some(rows) if rows[0].city == row.city => rows.push(row),
-                _ => by_city.push(vec![row]),
-            }
-        }
-        let cities: Vec<City> = by_city.into_iter().filter_map(City::new).collect();
+        let cities = listed_cities(db).await?;
+        let city_list = cities.iter().map(|rows| overview(rows)).collect();
+        let cities: Vec<City> = cities.into_iter().map(City::new).collect();
 
         let mut city_of: HashMap<i32, (usize, i64)> = HashMap::new();
         for (position, city) in cities.iter().enumerate() {
             for place in city.places.iter().filter(|p| p.authors >= MIN_AUTHORS) {
                 let best = city_of.entry(place.id).or_insert((position, place.authors));
-                if place.authors > best.1 {
+                let is_same_kind = cities[best.0].is_thin == city.is_thin;
+                if is_same_kind && place.authors > best.1 {
                     *best = (position, place.authors);
                 }
             }
@@ -274,11 +292,15 @@ impl MapIndex {
 
         let regions = regions(db).await?;
         let mut others = all_places(db, &regions).await?;
+        let is_of_rich = |p: &PlaceRow| {
+            city_of
+                .get(&p.id)
+                .is_some_and(|city| !cities[*city].is_thin)
+        };
         others.retain(|p| {
             let near_city = || {
-                let mut cities = cities.iter();
-                cities
-                    .any(|c| distance_km((c.lat, c.lng), (p.lat, p.lng)) * 1000.0 <= CITY_RADIUS_M)
+                let mut rich = cities.iter().filter(|city| !city.is_thin);
+                rich.any(|c| distance_km((c.lat, c.lng), (p.lat, p.lng)) * 1000.0 <= CITY_RADIUS_M)
             };
             let is_sight = SIGHT_CATEGORIES.contains(&p.category.as_str());
             let min_authors = if p.authors < MIN_AUTHORS && is_sight && !near_city() {
@@ -286,7 +308,7 @@ impl MapIndex {
             } else {
                 MIN_AUTHORS
             };
-            p.authors >= min_authors && is_shown(p) && !city_of.contains_key(&p.id)
+            p.authors >= min_authors && is_shown(p) && !is_of_rich(p)
         });
 
         let of_cities = cities.iter().flat_map(|city| &city.places);
@@ -304,6 +326,7 @@ impl MapIndex {
             .collect();
         Ok(MapIndex {
             cities,
+            city_list,
             city_of,
             others,
             regions,
@@ -341,24 +364,21 @@ impl MapIndex {
 }
 
 impl City {
-    /// None when the list of cities does not have it either.
-    fn new(rows: Vec<PlaceRow>) -> Option<Self> {
+    fn new(rows: Vec<PlaceRow>) -> Self {
         let listed: Vec<&PlaceRow> = rows.iter().filter(|p| p.is_listed()).collect();
         let open_views = View::ALL.into_iter();
         let open_views: Vec<View> = open_views
             .filter(|view| status(*view, &listed).open)
             .collect();
-        if !open_views.contains(&View::Top) {
-            return None;
-        }
         let (name, lat, lng) = (rows[0].city.clone(), rows[0].city_lat, rows[0].city_lng);
-        Some(City {
+        City {
             name,
             lat,
             lng,
+            is_thin: rows[0].is_thin,
             places: rows.into_iter().filter(is_shown).collect(),
             open_views,
-        })
+        }
     }
 }
 
@@ -468,7 +488,8 @@ async fn all_places(db: &PgPool, regions: &[Region]) -> AppResult<Vec<PlaceRow>>
             0::bigint AS article_count, 0::bigint AS city_authors, 0::bigint AS city_known,
             '{{}}'::bigint[] AS city_with,
             p.id, p.name, p.category, p.name_norm, ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng,
-            s.authors, s.known, s.with_whom AS "with", s.has_reason, line.line, today.status
+            s.authors, s.known, s.with_whom AS "with", s.has_reason, line.line, today.status,
+            FALSE AS is_thin
         FROM stat s
         JOIN tb_place p ON p.id = s.place_id
         LEFT JOIN {PLACE_LINES_SQL} AS line ON line.place_id = p.id
@@ -533,7 +554,8 @@ fn candidates<'a>(
         score,
     };
     let mut found = Vec::new();
-    for (position, city) in index.cities.iter().enumerate() {
+    let cities = index.cities.iter().enumerate();
+    for (position, city) in cities.filter(|(_, city)| !city.is_thin) {
         let is_own = |p: &&PlaceRow| index.city_of.get(&p.id) == Some(&position);
         let asked = city.places.iter().filter(|p| is_asked(p));
         if view == View::Top {
@@ -654,6 +676,7 @@ pub async fn get_map_picks(
         let is_sure = |theme: &&Theme| theme.score >= theme::MIN_SCORE;
         let of_place = index.themes.get(&place.id).into_iter().flatten();
         let seasons = index.seasons.get(&place.id).cloned();
+        let city = city.or_else(|| Some(&index.cities[*index.city_of.get(&place.id)?]));
         let region = match city {
             Some(_) => None,
             None => index.name_at((place.lat, place.lng)),

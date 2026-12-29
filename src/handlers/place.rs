@@ -29,7 +29,8 @@ pub async fn get_place(
     Path(id): Path<i32>,
     Query(query): Query<PlaceQuery>,
 ) -> AppResult<Json<PlaceDetailResponse>> {
-    let place = services::place::get_place(&state.db, id, query.companion.as_deref()).await?;
+    let companion = query.companion.as_deref();
+    let place = services::place::get_place(&state.db, &state.map, id, companion).await?;
     Ok(Json(place))
 }
 

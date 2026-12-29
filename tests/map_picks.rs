@@ -312,3 +312,32 @@ async fn status(db: &PgPool, query: &str) -> u16 {
     let (status, _) = get_json(app(db.clone(), test_config()), &uri, None).await;
     status.as_u16()
 }
+
+/// A city that is listed for one sight has its name on the map, and the sights around it that only
+/// one person names stay.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_thin_city_keeps_the_lone_sights_around_it(db: PgPool) {
+    seed_city(&db).await;
+    seed_village(&db).await;
+    for i in 2..5 {
+        article(&db, &format!("v{i}"), &["마을"], &[20]).await;
+    }
+    let (lat, lng) = VILLAGE;
+    let view = format!(
+        "north={}&south={}&east={}&west={}",
+        lat + 0.1,
+        lat - 0.1,
+        lng + 0.1,
+        lng - 0.1
+    );
+    // One more person names the lake, in an article that does not name the village.
+    article(&db, "w0", &["타이베이", "다른 마을"], &[20]).await;
+    let village = picks(&db, &view).await;
+    assert_eq!(village["center"]["city"], "마을");
+    assert_eq!(ids(&village), [20, 21]);
+    assert_eq!(village["places"][0]["city"], "마을");
+    assert_eq!(village["places"][0]["authorCount"], 6);
+    let of_city = get(&db, "/v1/cities/마을/picks").await;
+    assert_eq!(of_city["places"][0]["authorCount"], 5);
+    assert_eq!(village["places"][1]["city"], Value::Null);
+}

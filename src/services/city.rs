@@ -17,6 +17,7 @@ use crate::{
     services::{
         article::repeats_merged,
         fact,
+        map::{distance_km, MapCache},
         place::{self, PLACE_LINES_SQL},
         season::{self, Season},
         theme::{self, Theme, LINES_SQL},
@@ -36,8 +37,11 @@ const FIRST_VISIT_FOOD: usize = 3;
 const MIN_LIFT: f64 = 1.3;
 /// Authors a companion view needs to open.
 const MIN_VIEW_AUTHORS: i64 = 25;
-/// Places any view needs to open, facilities included. A city is listed when its `top` view is open.
+/// Places any view needs to open, facilities included. `top` of a thin city needs only a sight, and
+/// its chosen list is filled up to this length.
 const MIN_VIEW_PLACES: usize = 8;
+/// Authors a place needs to fill the chosen list of a thin city.
+const MIN_FILL_AUTHORS: i64 = 2;
 /// Places farther from the middle of the city are day trips.
 pub(super) const CITY_RADIUS_M: f64 = 40_000.0;
 /// Places with a season label that a city needs before it shows them by season.
@@ -82,6 +86,41 @@ const CITY_SPELLINGS: [(&str, &str); 24] = [
     ("신베이시", "신베이"),
 ];
 
+/// Well-known cities without a sight of `MIN_PLACE_AUTHORS` authors yet. They are listed with one of
+/// `MIN_FILL_AUTHORS`.
+const WELL_KNOWN_CITIES: [&str; 18] = [
+    "리스본",
+    "비엔나",
+    "베네치아",
+    "프라하",
+    "부다페스트",
+    "베른",
+    "말라가",
+    "멜버른",
+    "라스베가스",
+    "고베",
+    "히로시마",
+    "가고시마",
+    "타이난",
+    "페낭",
+    "자카르타",
+    "마닐라",
+    "광저우",
+    "시안",
+];
+
+/// Areas with a sight of enough authors that are no city to choose: regions, and villages whose
+/// sights are those of the city next to them.
+const NO_CITIES: [&str; 5] = [
+    "남해",
+    "예산",
+    "하와이 빅아일랜드",
+    // Interlaken
+    "그린델발트",
+    // Taipei
+    "단수이",
+];
+
 /// Shops with many branches: a list shows one of them. Written like `place_name_norm` does.
 const CHAINS: [&str; 33] = [
     "돈키",
@@ -123,7 +162,7 @@ const CHAINS: [&str; 33] = [
 const MIXED_CATEGORIES: [&str; 2] = ["쇼핑몰", "기타"];
 /// Places of `MIXED_CATEGORIES` that serve a trip and are no reason for one, by a part of the name.
 /// Written like `place_name_norm` does. Not here: "마켓" and "시장", which are sights as often.
-const FACILITIES: [&str; 59] = [
+const FACILITIES: [&str; 74] = [
     // Changing money
     "환전",
     // Groceries and daily needs
@@ -167,6 +206,17 @@ const FACILITIES: [&str; 59] = [
     "esselunga",
     "icamaxi",
     "슈퍼rewe",
+    "auchan",
+    "amanhecer",
+    "meusuper",
+    // Supermarkets of Japan, Australia and America. Not "이온": its malls are a reason to go.
+    "푸지마켓",
+    "마루요시센터",
+    "울워스",
+    "콜스",
+    "kmart",
+    "트레이더스조",
+    "랄프스",
     // Medicine and cosmetics
     "약국",
     "드럭스토어",
@@ -181,10 +231,15 @@ const FACILITIES: [&str; 59] = [
     "rossmann",
     "로스만",
     "boots",
+    "druni",
+    "drogaria",
     // Souvenir shops
     "기념품",
     "gift",
     "엘스토어",
+    "souvenir",
+    "aufco",
+    "jp슈퍼스토어",
     // Transit
     "국제공항",
     "면세점",
@@ -331,6 +386,9 @@ pub(super) struct PlaceRow {
     pub(super) has_reason: bool,
     pub(super) line: Option<String>,
     pub(super) status: Option<Json<PlaceStatus>>,
+    /// Whether the articles about this city only are too few for its lists, so that those about
+    /// several cities count too. The same in all rows of the city
+    pub(super) is_thin: bool,
 }
 
 impl PlaceRow {
@@ -367,6 +425,10 @@ impl PlaceRow {
         self.status
             .as_ref()
             .is_some_and(|status| status.kind == StatusKind::Closed)
+    }
+
+    fn is_sight(&self) -> bool {
+        SIGHT_CATEGORIES.contains(&self.category.as_str())
     }
 
     pub(super) fn chain(&self) -> Option<&'static str> {
@@ -429,45 +491,119 @@ fn shown_city(name: &str) -> &str {
         .map_or(name, |(_, city)| city)
 }
 
+/// A city with enough articles of its own, and its middle.
+#[derive(Debug)]
+pub(super) struct RichCity {
+    pub(super) name: String,
+    pub(super) lat: f64,
+    pub(super) lng: f64,
+}
+
+/// The cities to choose from, each with its places: the rich ones, then the thin ones, whose numbers
+/// also count articles about several cities. In both, the most authors first.
+pub(super) async fn listed_cities(db: &PgPool) -> AppResult<Vec<Vec<PlaceRow>>> {
+    let mut cities = by_city(place_rows(db, None, None).await?);
+    cities.retain(|rows| is_open(rows));
+    let rich: Vec<RichCity> = cities
+        .iter()
+        .map(|rows| RichCity {
+            name: rows[0].city.clone(),
+            lat: rows[0].city_lat,
+            lng: rows[0].city_lng,
+        })
+        .collect();
+    let thin = by_city(place_rows(db, None, Some(&rich)).await?);
+    cities.extend(thin.into_iter().filter(|rows| is_open(rows)));
+    Ok(cities)
+}
+
+/// The places of one city, listed or not, with the same numbers as in `listed_cities`.
+async fn rows_of_city(db: &PgPool, map: &MapCache, city: &str) -> AppResult<Vec<PlaceRow>> {
+    let rows = place_rows(db, Some(city), None).await?;
+    if rows.is_empty() || is_open(&rows) {
+        return Ok(rows);
+    }
+    let mut rich = map.rich_cities(db).await?;
+    // It was one when the map was read last.
+    rich.retain(|other| other.name != city);
+    place_rows(db, Some(city), Some(&rich)).await
+}
+
+fn by_city(rows: Vec<PlaceRow>) -> Vec<Vec<PlaceRow>> {
+    let mut cities: Vec<Vec<PlaceRow>> = Vec::new();
+    for row in rows {
+        match cities.last_mut() {
+            Some(rows) if rows[0].city == row.city => rows.push(row),
+            _ => cities.push(vec![row]),
+        }
+    }
+    cities
+}
+
+/// Whether the city has a first screen: only then it is listed.
+fn is_open(rows: &[PlaceRow]) -> bool {
+    let places: Vec<_> = rows.iter().filter(|p| p.is_listed()).collect();
+    status(View::Top, &places).open
+}
+
 /// The places within reach of a city, or of every city with enough authors for a list. Counts
 /// articles about that city only, and people instead of articles, after merging places.
+/// With `rich`, for thin cities: counts articles about several cities too, and leaves out those rich
+/// cities and the places that are nearer to one of them. The middle of a city always comes from the
+/// articles about that city only.
 /// Sorted by city, then by authors. Sorting by the rules of a language would take half of the time
 /// for all cities, hence "C".
-pub(super) async fn place_rows(db: &PgPool, city: Option<&str>) -> AppResult<Vec<PlaceRow>> {
+async fn place_rows(
+    db: &PgPool,
+    city: Option<&str>,
+    rich: Option<&[RichCity]>,
+) -> AppResult<Vec<PlaceRow>> {
     let (spelled, shown) = spellings();
+    let is_thin = rich.is_some();
+    let rich = rich.unwrap_or_default();
+    let names: Vec<&str> = rich.iter().map(|city| city.name.as_str()).collect();
+    let names_of = if is_thin {
+        "SELECT DISTINCT unnest(a.city) AS name"
+    } else {
+        "SELECT a.city[1] AS name WHERE cardinality(a.city) = 1"
+    };
     let sql = format!(
         r#"
         WITH article AS MATERIALIZED (
-            SELECT a.id, COALESCE(s.city, a.city[1]) COLLATE "C" AS city, a.country[1] AS country,
+            SELECT DISTINCT ON (a.id, COALESCE(s.city, c.name))
+                a.id, COALESCE(s.city, c.name) COLLATE "C" AS city, a.country[1] AS country,
                 ({AUTHOR_SQL}) COLLATE "C" AS author, {COMPANIONS_SQL} AS who,
-                {COMPANION_KNOWN_SQL} AS known
+                {COMPANION_KNOWN_SQL} AS known, cardinality(a.city) = 1 AS is_only
             FROM tb_article_metadata a
-            LEFT JOIN unnest($2::text[], $3::text[]) AS s(spelled, city) ON s.spelled = a.city[1]
-            WHERE cardinality(a.city) = 1
-              AND ($1::text IS NULL OR COALESCE(s.city, a.city[1]) = $1)
+            CROSS JOIN LATERAL ({names_of}) AS c
+            LEFT JOIN unnest($2::text[], $3::text[]) AS s(spelled, city) ON s.spelled = c.name
+            WHERE ($1::text IS NULL OR COALESCE(s.city, c.name) = $1)
+              AND COALESCE(s.city, c.name) <> ALL($6)
         ), city AS (
-            SELECT a.city, mode() WITHIN GROUP (ORDER BY a.country) AS country,
+            SELECT a.city,
+                mode() WITHIN GROUP (ORDER BY a.country) FILTER (WHERE a.is_only) AS country,
                 count(*) AS article_count,
                 count(DISTINCT a.author) AS city_authors,
                 count(DISTINCT a.author) FILTER (WHERE a.known) AS city_known,
                 {city_with} AS city_with
             FROM article a
             GROUP BY a.city
-            HAVING $1 IS NOT NULL OR count(DISTINCT a.author) >= $4
+            HAVING $1 IS NOT NULL OR count(DISTINCT a.author) >= $4 OR a.city = ANY($7)
         ), visit AS MATERIALIZED (
-            SELECT a.city, a.id, a.author, a.who, a.known,
+            SELECT a.city, a.id, a.author, a.who, a.known, a.is_only,
                 COALESCE(r.new_place_id, mp.place_id) AS place_id,
                 bool_or(btrim(mp.review_context) <> '') AS has_reason
             FROM article a
             JOIN city c ON c.city = a.city
             JOIN tb_mentioned_place mp ON mp.article_id = a.id AND mp.place_id IS NOT NULL
             LEFT JOIN tb_place_redirect r ON r.old_place_id = mp.place_id
-            GROUP BY 1, 2, 3, 4, 5, 6
+            GROUP BY 1, 2, 3, 4, 5, 6, 7
         ), middle AS (
             SELECT v.city,
                 percentile_cont(0.5) WITHIN GROUP (ORDER BY ST_Y(p.geom)) AS lat,
                 percentile_cont(0.5) WITHIN GROUP (ORDER BY ST_X(p.geom)) AS lng
             FROM visit v JOIN tb_place p ON p.id = v.place_id
+            WHERE v.is_only
             GROUP BY v.city
         ), stat AS (
             SELECT v.city, v.place_id,
@@ -484,7 +620,7 @@ pub(super) async fn place_rows(db: &PgPool, city: Option<&str>) -> AppResult<Vec
             p.name_norm,
             ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng,
             s.authors, s.known, s.with_whom AS "with", s.has_reason, line.line,
-            today.status
+            today.status, $8 AS is_thin
         FROM stat s
         JOIN city c ON c.city = s.city
         JOIN middle m ON m.city = s.city
@@ -498,15 +634,32 @@ pub(super) async fn place_rows(db: &PgPool, city: Option<&str>) -> AppResult<Vec
         place_with = with_sql("v"),
         statuses = fact::statuses_sql(),
     );
-    let rows = sqlx::query_as(&sql)
+    let query = sqlx::query_as(&sql)
         .bind(city)
         .bind(spelled)
         .bind(shown)
         .bind(MIN_PLACE_AUTHORS)
         .bind(CITY_RADIUS_M)
-        .fetch_all(db)
-        .await
-        .context("도시 장소 집계 중 오류가 발생했습니다.")?;
+        .bind(names)
+        .bind(if is_thin { &WELL_KNOWN_CITIES[..] } else { &[] })
+        .bind(is_thin);
+    let rows = if is_thin {
+        // Postgres expects far too many rows and would compile the query, which takes most of the
+        // time.
+        let mut tx = db.begin().await?;
+        sqlx::query("SET LOCAL jit = off").execute(&mut *tx).await?;
+        let rows = query.fetch_all(&mut *tx).await;
+        tx.commit().await?;
+        rows
+    } else {
+        query.fetch_all(db).await
+    };
+    let mut rows: Vec<PlaceRow> = rows.context("도시 장소 집계 중 오류가 발생했습니다.")?;
+    rows.retain(|p| {
+        let to = |lat, lng| distance_km((lat, lng), (p.lat, p.lng));
+        let to_city = to(p.city_lat, p.city_lng);
+        rich.iter().all(|other| to(other.lat, other.lng) >= to_city)
+    });
     Ok(rows)
 }
 
@@ -562,7 +715,8 @@ fn theme_counts(
 
 /// The chosen list of a view, without facilities: they stay on the later pages and in the search.
 /// `places` are those of one city, the most authors first; `themed` has what the places have of the
-/// asked themes and moves places with more of it up.
+/// asked themes and moves places with more of it up. In `top` of a thin city, places with fewer
+/// authors follow when the list is short.
 pub(super) fn choose<'a>(
     view: View,
     places: &[&'a PlaceRow],
@@ -573,7 +727,39 @@ pub(super) fn choose<'a>(
         .copied()
         .filter(|p| !p.is_facility())
         .collect();
-    pass(view, &places, themed)
+    let mut chosen = pass(view, &places, themed, MIN_PLACE_AUTHORS);
+    let is_thin = places.first().is_some_and(|p| p.is_thin);
+    if view == View::Top && is_thin && chosen.len() < MIN_VIEW_PLACES {
+        for place in pass(view, &places, themed, MIN_FILL_AUTHORS) {
+            let is_same = |other: &&PlaceRow| {
+                other.id == place.id || (place.chain().is_some() && other.chain() == place.chain())
+            };
+            if chosen.len() < MIN_VIEW_PLACES && !chosen.iter().any(is_same) {
+                chosen.push(place);
+            }
+        }
+    }
+    chosen
+}
+
+/// Whether a thin city is one to choose: with a sight that enough people name.
+fn is_destination(places: &[&PlaceRow]) -> bool {
+    let Some(city) = places.first().map(|p| p.city.as_str()) else {
+        return false;
+    };
+    let min_authors = if WELL_KNOWN_CITIES.contains(&city) {
+        MIN_FILL_AUTHORS
+    } else {
+        MIN_PLACE_AUTHORS
+    };
+    let is_reason = |p: &&PlaceRow| {
+        p.is_sight()
+            && p.has_reason
+            && p.authors >= min_authors
+            && !p.is_closed()
+            && !p.is_facility()
+    };
+    !NO_CITIES.contains(&city) && places.iter().any(is_reason)
 }
 
 /// The places that pass the rules of a view, in its order and no more than it shows.
@@ -581,10 +767,11 @@ fn pass<'a>(
     view: View,
     places: &[&'a PlaceRow],
     themed: &HashMap<i32, Match>,
+    min_authors: i64,
 ) -> Vec<&'a PlaceRow> {
     let mut passed: Vec<(&PlaceRow, f64)> = places
         .iter()
-        .filter(|p| p.has_reason && p.authors >= MIN_PLACE_AUTHORS)
+        .filter(|p| p.has_reason && p.authors >= min_authors)
         .filter_map(|p| {
             let score = match view {
                 View::Top => p.authors as f64,
@@ -619,7 +806,7 @@ fn pass<'a>(
         let mut slot = None;
         if view == View::First {
             let category = place.category.as_str();
-            let (count, max) = if SIGHT_CATEGORIES.contains(&category) {
+            let (count, max) = if place.is_sight() {
                 (&mut sights, FIRST_VISIT_SIGHTS)
             } else if FOOD_CATEGORIES.contains(&category) {
                 (&mut food, FIRST_VISIT_FOOD)
@@ -683,7 +870,8 @@ pub(super) fn status(view: View, places: &[&PlaceRow]) -> ViewStatus {
     let place_count = choose(view, &visitable, &HashMap::new()).len();
     // Facilities and closed places count here: people wrote enough about the city, also if a list
     // gets a bit shorter.
-    let passed = pass(view, places, &HashMap::new()).len();
+    let passed = pass(view, places, &HashMap::new(), MIN_PLACE_AUTHORS).len();
+    let is_thin_top = view == View::Top && places.first().is_some_and(|p| p.is_thin);
     let author_count = places.first().map_or(0, |p| match view {
         View::With(who) => p.city_with[who],
         View::Repeat => 0,
@@ -701,6 +889,11 @@ pub(super) fn status(view: View, places: &[&PlaceRow]) -> ViewStatus {
                 COMPANIONS[who].label
             ),
         }),
+        _ if is_thin_top && is_destination(places) => None,
+        _ if is_thin_top => Some(ClosedReason {
+            code: "NOT_ENOUGH_PLACES",
+            message: "추천 목록을 보여 줄 만큼 후기가 모이지 않았습니다.".to_owned(),
+        }),
         _ if passed < MIN_VIEW_PLACES => Some(ClosedReason {
             code: "NOT_ENOUGH_PLACES",
             message: format!(
@@ -712,6 +905,7 @@ pub(super) fn status(view: View, places: &[&PlaceRow]) -> ViewStatus {
     ViewStatus {
         view: view.key(),
         open: closed_reason.is_none(),
+        few_places: is_thin_top && closed_reason.is_none() && passed < MIN_VIEW_PLACES,
         closed_reason,
         author_count,
         place_count,
@@ -754,33 +948,32 @@ struct StopRow {
     lng: Option<f64>,
 }
 
-/// Cities whose `top` view is open, the most authors first.
-pub async fn list_cities(db: &PgPool) -> AppResult<Vec<CityOverviewItem>> {
-    let rows = place_rows(db, None).await?;
-    Ok(rows
-        .chunk_by(|a, b| a.city == b.city)
-        .filter_map(|rows| {
-            let places: Vec<_> = rows.iter().filter(|p| p.is_listed()).collect();
-            let views = View::ALL.map(|view| status(view, &places));
-            let city = &rows[0];
-            views[0].open.then(|| CityOverviewItem {
-                city: city.city.clone(),
-                country: city.country.clone(),
-                lat: city.city_lat,
-                lng: city.city_lng,
-                article_count: city.article_count,
-                author_count: city.city_authors,
-                place_count: places.iter().filter(|p| !p.is_closed()).count(),
-                views: views.into(),
-            })
-        })
-        .collect())
+/// Cities whose `top` view is open, those with few articles last.
+pub async fn list_cities(db: &PgPool, map: &MapCache) -> AppResult<Vec<CityOverviewItem>> {
+    map.city_list(db).await
+}
+
+/// `rows` are those of one city.
+pub(super) fn overview(rows: &[PlaceRow]) -> CityOverviewItem {
+    let places: Vec<_> = rows.iter().filter(|p| p.is_listed()).collect();
+    let city = &rows[0];
+    CityOverviewItem {
+        city: city.city.clone(),
+        country: city.country.clone(),
+        lat: city.city_lat,
+        lng: city.city_lng,
+        article_count: city.article_count,
+        author_count: city.city_authors,
+        place_count: places.iter().filter(|p| !p.is_closed()).count(),
+        views: View::ALL.map(|view| status(view, &places)).into(),
+    }
 }
 
 /// Page 0 is the chosen list, whatever its length. The pages after it have the other places of
 /// the city, the most authors first in every view: a lift of a few authors means nothing.
 pub async fn get_city_picks(
     db: &PgPool,
+    map: &MapCache,
     city: &str,
     query: CityPicksQuery,
 ) -> AppResult<CityPicksResponse> {
@@ -793,7 +986,7 @@ pub async fn get_city_picks(
         .clamp(1, MAX_PAGE_SIZE) as usize;
     let city = shown_city(city);
 
-    let rows = place_rows(db, Some(city)).await?;
+    let rows = rows_of_city(db, map, city).await?;
     if rows.is_empty() {
         return Err(unknown_city(city));
     }
@@ -950,6 +1143,7 @@ pub(super) async fn reasons(
 /// away or no article is about one city only.
 pub async fn place_in_city(
     db: &PgPool,
+    map: &MapCache,
     kept_id: i32,
     ids: &[i32],
 ) -> AppResult<Option<PlaceInCity>> {
@@ -969,7 +1163,7 @@ pub async fn place_in_city(
     .await
     .context("장소의 도시 조회 중 오류가 발생했습니다.")?;
     let Some(city) = city else { return Ok(None) };
-    let rows = place_rows(db, Some(&city)).await?;
+    let rows = rows_of_city(db, map, &city).await?;
     let row = rows.iter().find(|p| p.id == kept_id);
     Ok(row.map(|p| PlaceInCity {
         city,

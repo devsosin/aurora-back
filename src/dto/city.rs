@@ -31,7 +31,7 @@ pub struct CityRoutesQuery {
 
 // ── Response DTOs ─────────────────────────────────────────────────────────────
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CityOverviewItem {
     pub city: String,
@@ -58,6 +58,10 @@ pub struct ViewStatus {
     /// it needs to open: that counts facilities such as supermarkets and places that closed for
     /// good, the list leaves them out
     pub place_count: usize,
+    /// Only there when true, in an open `top`: the city is known for a few places, and some of the
+    /// chosen list can have less than the usual number of authors
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub few_places: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

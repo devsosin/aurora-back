@@ -57,8 +57,8 @@ pub struct MapCenter {
 
 #[derive(Debug, Serialize)]
 pub struct MapPlaceItem {
-    /// `author_count` is that of the list of its city. Outside of the cities: everyone who wrote
-    /// about it. A reason is always there
+    /// `author_count` is that of the list of its city. Outside of the cities, and in one that only
+    /// few articles are about: everyone who wrote about it. A reason is always there
     #[serde(flatten)]
     pub place: CityPlaceItem,
     /// The listed city whose articles name it most

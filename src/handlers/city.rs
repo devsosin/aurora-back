@@ -12,7 +12,7 @@ use crate::{
 };
 
 pub async fn list_cities(State(state): State<AppState>) -> AppResult<Json<Vec<CityOverviewItem>>> {
-    let cities = services::city::list_cities(&state.db).await?;
+    let cities = services::city::list_cities(&state.db, &state.map).await?;
     Ok(Json(cities))
 }
 
@@ -21,7 +21,7 @@ pub async fn get_city_picks(
     Path(city): Path<String>,
     Query(query): Query<CityPicksQuery>,
 ) -> AppResult<Json<CityPicksResponse>> {
-    let picks = services::city::get_city_picks(&state.db, &city, query).await?;
+    let picks = services::city::get_city_picks(&state.db, &state.map, &city, query).await?;
     Ok(Json(picks))
 }
 

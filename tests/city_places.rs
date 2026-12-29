@@ -961,7 +961,7 @@ async fn a_place_belongs_to_the_nearest_new_city(db: PgPool) {
     assert_eq!(city_names(&db).await, ["루체른", "취리히"]);
     let zurich = get(&db, "/v1/cities/취리히/picks").await;
     assert_eq!(ids(&zurich), [3]);
-    assert_eq!(zurich["total"], 2);
+    assert_eq!(zurich["total"], 1);
     assert_eq!(ids(&get(&db, "/v1/cities/루체른/picks").await), [1, 2]);
 }
 
@@ -1204,6 +1204,57 @@ async fn the_name_of_a_town_is_only_on_the_later_pages(db: PgPool) {
     let top = ids(&picks(&db, "").await);
     assert!(top.contains(&11) && !top.contains(&10));
     assert_eq!(ids(&picks(&db, "page=1").await), [10]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_place_that_is_only_the_city_is_no_place_of_it(db: PgPool) {
+    seed(&db).await;
+    let before = get(&db, "/v1/cities").await;
+    // Also with another spelling or spacing. A longer name is a place of its own.
+    place(&db, 10, "타이 베이", "관광명소", 121.5).await;
+    place(&db, 11, "타이페이", "관광명소", 121.5).await;
+    place(&db, 12, "타이베이 101", "관광명소", 121.5).await;
+    for id in 10..=12 {
+        visits(&db, id, 20, &["타이베이"]).await;
+    }
+
+    for view in ["top", "first"] {
+        let shown = ids(&picks(&db, &format!("view={view}")).await);
+        assert!(shown.contains(&12) && !shown.contains(&10) && !shown.contains(&11));
+    }
+    assert_eq!(picks(&db, "").await["total"], 10);
+    assert_eq!(ids(&picks(&db, "page=1").await), [0i64; 0]);
+    let cities = get(&db, "/v1/cities").await;
+    assert_eq!(cities[0]["placeCount"], 10);
+    assert_eq!(cities[0]["authorCount"], before[0]["authorCount"]);
+    let map = get(&db, "/v1/map/picks?north=26&south=24&east=123&west=121").await;
+    assert_eq!(map["total"], 10);
+
+    // It is still found by its name and has its page.
+    let found = get(&db, "/v1/places/search?name=타이페이").await;
+    assert_eq!(found[0]["id"], 11);
+    assert_eq!(get(&db, "/v1/places/10").await["name"], "타이 베이");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_city_may_be_a_day_trip_of_another(db: PgPool) {
+    seed(&db).await;
+    // 100 km east of Taipei, a city of its own under a name that is not quite its city's.
+    place(&db, 101, "보라카이 섬", "관광명소", 122.5).await;
+    visits(&db, 101, 17, &["타이베이"]).await;
+    for id in 111..=118 {
+        place(&db, id, &format!("Beach {id}"), "관광명소", 122.5).await;
+        visits(&db, id, 9, &["보라카이"]).await;
+    }
+    visits(&db, 101, 9, &["보라카이"]).await;
+
+    let top = picks(&db, "").await;
+    assert_eq!(find(&top, 101)["dayTrip"]["distanceKm"], 101);
+    let of_city = get(&db, "/v1/cities/보라카이/picks").await;
+    assert!(!ids(&of_city).contains(&101));
+    assert_eq!(of_city["total"], 8);
+    let map = get(&db, "/v1/map/picks?north=26&south=24&east=125&west=121").await;
+    assert!(ids(&map).contains(&111) && !ids(&map).contains(&101));
 }
 
 /// The lake and the street of Yufuin: people name the tour for the area and not for each of them.

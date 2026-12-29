@@ -181,6 +181,10 @@ const WAYS_THERE: [(i32, &[&str]); 20] = [
     (8864, &["tour", "car"]), // 누에보다리: owner
 ];
 
+/// Places that are only the city itself under another name than the city's, as (city, place name).
+const OTHER_CITY_NAMES: [(&str, &str); 2] =
+    [("보라카이", "보라카이 섬"), ("말라가", "말라가 센트로")];
+
 /// Towns that are stored as a place next to their own sights, by name. They are in no chosen list,
 /// but on the later pages and in the search.
 const TOWNS: [&str; 1] = ["벳푸"];
@@ -522,10 +526,22 @@ impl PlaceRow {
                 || FACILITY_STARTS.iter().any(|start| name.starts_with(start)))
     }
 
-    /// Whether it is only the city itself, as in "a base for trips". Rich cities have no such place in
-    /// a list.
+    /// Whether it is only the city `city` itself, as in "a base for trips", by its name.
+    fn is_named_as(&self, city: &str) -> bool {
+        let norm = |name: &str| name.split_whitespace().collect::<String>().to_lowercase();
+        let others = CITY_SPELLINGS
+            .into_iter()
+            .chain(OTHER_CITY_NAMES.map(|(city, name)| (name, city)))
+            .filter_map(|(name, of)| (of == city).then_some(name));
+        others
+            .chain([city])
+            .any(|name| norm(name) == self.name_norm)
+    }
+
+    /// Whether it is only the city whose place it is here. Such a place is in no list of that city,
+    /// and only counts when a view opens. Another city may have it, as a day trip for example.
     fn is_own_city(&self) -> bool {
-        self.is_thin && self.name == self.city
+        self.is_named_as(&self.city)
     }
 
     /// Whether it is only the name of a town whose sights are places too.
@@ -599,7 +615,14 @@ pub(super) struct Center {
 }
 
 impl Center {
-    fn of(rows: &[PlaceRow]) -> Self {
+    /// Whether the place is only this city itself. The distance keeps apart what merely has its
+    /// name, like a restaurant in another country.
+    pub(super) fn is_only(&self, place: &PlaceRow) -> bool {
+        let metres = distance_km((self.lat, self.lng), (place.lat, place.lng)) * 1000.0;
+        place.is_named_as(&self.name) && metres <= MAIN_SIGHT_RADIUS_M
+    }
+
+    pub(super) fn of(rows: &[PlaceRow]) -> Self {
         Center {
             name: rows[0].city.clone(),
             lat: rows[0].city_lat,
@@ -1153,7 +1176,10 @@ pub(super) fn overview(rows: &[PlaceRow]) -> CityOverviewItem {
         lng: city.city_lng,
         article_count: city.article_count,
         author_count: city.city_authors,
-        place_count: places.iter().filter(|p| !p.is_closed()).count(),
+        place_count: places
+            .iter()
+            .filter(|p| !p.is_closed() && !p.is_own_city())
+            .count(),
         views: View::ALL.map(|view| status(view, &places)).into(),
     }
 }
@@ -1193,6 +1219,8 @@ pub async fn get_city_picks(
         });
     }
 
+    // It counts when a view opens, and is not shown.
+    places.retain(|p| !p.is_own_city());
     // A place that closed does not hide the seasons of the others either.
     let ids: Vec<i32> = places.iter().map(|p| p.id).collect();
     let seasons_of = season::of_places(db, &ids, None).await?;

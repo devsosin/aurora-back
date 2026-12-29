@@ -943,3 +943,49 @@ async fn a_thin_city_leaves_the_sights_of_a_rich_neighbour(db: PgPool) {
     assert_eq!(top["total"], 1);
     assert_eq!(city_names(&db).await, ["타이베이", "호이안"]);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_place_belongs_to_the_nearest_new_city(db: PgPool) {
+    // Two thin cities, 35 km apart. The mountain is close to Lucerne.
+    place(&db, 1, "Bridge", "관광명소", 121.0).await;
+    place(&db, 2, "Mountain", "관광명소", 121.05).await;
+    place(&db, 3, "Hill", "관광명소", 121.35).await;
+    // The city itself is no place to choose.
+    place(&db, 4, "취리히", "관광명소", 121.35).await;
+    for i in 0..5 {
+        article(&db, &format!("l{i}"), None, &["루체른"], &[1]).await;
+        article(&db, &format!("z{i}"), None, &["취리히"], &[3, 4]).await;
+        let both = ["취리히", "루체른"];
+        article(&db, &format!("b{i}"), None, &both, &[2]).await;
+    }
+    assert_eq!(city_names(&db).await, ["루체른", "취리히"]);
+    let zurich = get(&db, "/v1/cities/취리히/picks").await;
+    assert_eq!(ids(&zurich), [3]);
+    assert_eq!(zurich["total"], 2);
+    assert_eq!(ids(&get(&db, "/v1/cities/루체른/picks").await), [1, 2]);
+}
+
+/// 60 km away: a quarter of those who wrote only about the city must have gone there, and five.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_main_sight_may_be_far_away(db: PgPool) {
+    place(&db, 1, "Castle", "관광명소", 121.0).await;
+    place(&db, 2, "Aquarium", "관광명소", 121.6).await;
+    place(&db, 3, "Restaurant", "식당", 121.6).await;
+    place(&db, 4, "Too far", "관광명소", 122.1).await;
+    for i in 0..20 {
+        let named: &[i32] = if i < 5 { &[1, 2, 3, 4] } else { &[1] };
+        article(&db, &format!("o{i}"), None, &["오키나와"], named).await;
+    }
+    let picks = || get(&db, "/v1/cities/오키나와/picks");
+    assert_eq!(ids(&picks().await), [1, 2]);
+
+    // The authors of articles about more cities do not count for the share.
+    for i in 0..9 {
+        let cities = ["오키나와", "후쿠오카"];
+        article(&db, &format!("m{i}"), None, &cities, &[1]).await;
+    }
+    assert_eq!(ids(&picks().await), [1, 2]);
+    // One more who stays in the city: less than a quarter.
+    article(&db, "o20", None, &["오키나와"], &[1]).await;
+    assert_eq!(ids(&picks().await), [1]);
+}

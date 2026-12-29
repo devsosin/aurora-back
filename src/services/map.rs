@@ -20,8 +20,8 @@ use crate::{
     error::{AppError, AppResult},
     services::{
         city::{
-            choose, listed_cities, match_of, overview, reasons, spellings, status, with_sql, Match,
-            PlaceRow, RichCity, View, AUTHOR_SQL, CITY_RADIUS_M, COMPANIONS_SQL,
+            choose, listed_cities, match_of, overview, reasons, spellings, status, with_sql,
+            Center, Match, PlaceRow, View, AUTHOR_SQL, CITY_RADIUS_M, COMPANIONS_SQL,
             COMPANION_KNOWN_SQL, SIGHT_CATEGORIES,
         },
         fact,
@@ -238,16 +238,15 @@ impl MapCache {
         Ok(self.get(db).await?.city_list.clone())
     }
 
-    /// The cities that have enough articles of their own.
-    pub(super) async fn rich_cities(&self, db: &PgPool) -> AppResult<Vec<RichCity>> {
+    /// The middles of the listed cities.
+    pub(super) async fn centers(&self, db: &PgPool) -> AppResult<Vec<Center>> {
         let index = self.get(db).await?;
-        let rich = index.cities.iter().filter(|city| !city.is_thin);
-        let rich = rich.map(|city| RichCity {
+        let centers = index.cities.iter().map(|city| Center {
             name: city.name.clone(),
             lat: city.lat,
             lng: city.lng,
         });
-        Ok(rich.collect())
+        Ok(centers.collect())
     }
 
     async fn refresh(&self, db: &PgPool) -> AppResult<Arc<MapIndex>> {
@@ -489,7 +488,7 @@ async fn all_places(db: &PgPool, regions: &[Region]) -> AppResult<Vec<PlaceRow>>
             '{{}}'::bigint[] AS city_with,
             p.id, p.name, p.category, p.name_norm, ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng,
             s.authors, s.known, s.with_whom AS "with", s.has_reason, line.line, today.status,
-            FALSE AS is_thin
+            FALSE AS is_thin, FALSE AS is_main_sight
         FROM stat s
         JOIN tb_place p ON p.id = s.place_id
         LEFT JOIN {PLACE_LINES_SQL} AS line ON line.place_id = p.id

@@ -231,10 +231,13 @@ async fn the_reason_is_from_the_view_if_it_can(db: PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn views_with_too_little_data_are_closed(db: PgPool) {
     seed(&db).await;
-    // Seven places are one too few for a city.
+    // Places to eat make no city.
+    for id in 60..67 {
+        place(&db, id, &format!("Food {id}"), "식당", 121.5).await;
+    }
     for i in 0..6 {
-        let author = format!("s{i}");
-        article(&db, &author, None, &["서울"], &[1, 2, 3, 4, 5, 6, 7]).await;
+        let named: Vec<i32> = (60..67).collect();
+        article(&db, &format!("s{i}"), None, &["서울"], &named).await;
     }
 
     let cities = get(&db, "/v1/cities").await;
@@ -482,6 +485,28 @@ async fn facilities_are_only_on_the_later_pages(db: PgPool) {
     assert!(found.to_string().contains("A 환전소"), "{found}");
 }
 
+#[sqlx::test(migrations = "./migrations")]
+async fn other_shops_are_facilities(db: PgPool) {
+    let shops = [
+        "푸지마켓",
+        "마루요시 센터",
+        "울워스",
+        "콜스",
+        "트레이더스조",
+    ];
+    let others = ["이온몰 A", "록스 마켓", "다카마쓰 유메타운"];
+    place(&db, 1, "Sight", "관광명소", 121.5).await;
+    for (id, name) in (10..).zip(shops.into_iter().chain(others)) {
+        place(&db, id, name, "쇼핑몰", 121.5).await;
+    }
+    for i in 0..5 {
+        let named: Vec<i32> = [1].into_iter().chain(10..18).collect();
+        article(&db, &format!("p{i}"), None, &["시드니"], &named).await;
+    }
+    let top = get(&db, "/v1/cities/시드니/picks").await;
+    assert_eq!(ids(&top), [1, 15, 16, 17]);
+}
+
 /// The shops of Europe, also in the spellings the articles use, and names that only look like one.
 #[sqlx::test(migrations = "./migrations")]
 async fn european_shops_are_facilities(db: PgPool) {
@@ -521,6 +546,9 @@ async fn european_shops_are_facilities(db: PgPool) {
         "ICA Maxi",
         "부츠(Boots)",
         "메르카도나",
+        "My Auchan",
+        "Drogaria Central",
+        "Matterland Souvenirs",
     ];
     let others = [
         "HEMA",
@@ -764,4 +792,200 @@ async fn unknown_names_are_errors(db: PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn an_empty_database_has_no_cities(db: PgPool) {
     assert_eq!(get(&db, "/v1/cities").await, serde_json::json!([]));
+}
+
+/// The names of the listed cities, in their order.
+async fn city_names(db: &PgPool) -> Vec<String> {
+    let cities = get(db, "/v1/cities").await;
+    let cities = cities.as_array().unwrap().iter();
+    cities
+        .map(|city| city["city"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Place 101 is a sight with five authors: three wrote about Seville only, two about more cities.
+/// 102 has two authors, 103 one.
+async fn seed_thin_city(db: &PgPool) {
+    for id in 101..=103 {
+        place(db, id, &format!("Seville {id}"), "관광명소", -6.0).await;
+    }
+    article(db, "a0", None, &["세비야"], &[101, 102, 103]).await;
+    article(db, "a1", None, &["세비야"], &[101, 102]).await;
+    article(db, "a2", None, &["세비야"], &[101]).await;
+    for author in ["a3", "a4"] {
+        article(db, author, None, &["타이베이", "세비야"], &[101, 1, 2, 3]).await;
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn one_famous_sight_lists_a_city(db: PgPool) {
+    seed(&db).await;
+    let before = get(&db, "/v1/cities").await;
+    let picks_before = picks(&db, "").await;
+    seed_thin_city(&db).await;
+
+    // The rich city is first and stays as it was, also without the new field.
+    let cities = get(&db, "/v1/cities").await;
+    assert_eq!(city_names(&db).await, ["타이베이", "세비야"]);
+    assert_eq!(cities[0], before[0]);
+    assert_eq!(picks(&db, "").await, picks_before);
+    assert_eq!(cities[0]["views"][0].get("fewPlaces"), None);
+
+    let city = &cities[1];
+    assert_eq!(city["authorCount"], 5);
+    assert_eq!(city["placeCount"], 3);
+    // The places of the other city in the same articles do not move its middle.
+    assert_eq!(city["lng"], -6.0);
+    assert_eq!(city["views"][0]["open"], true);
+    assert_eq!(city["views"][0]["fewPlaces"], true);
+    assert_eq!(city["views"][0]["placeCount"], 2);
+
+    let top = get(&db, "/v1/cities/세비야/picks").await;
+    assert_eq!(ids(&top), [101, 102]);
+    assert_eq!(top["view"], city["views"][0]);
+    assert_eq!(top["places"][0]["authorCount"], 5);
+    assert_eq!(top["hasMore"], true);
+    let more = get(&db, "/v1/cities/세비야/picks?page=1").await;
+    assert_eq!(ids(&more), [103]);
+    // The place says the same about itself.
+    let detail = get(&db, "/v1/places/101").await;
+    assert_eq!(detail["inCity"]["city"], "세비야");
+    assert_eq!(detail["inCity"]["authorCount"], 5);
+
+    for view in [
+        "first", "parents", "kids", "couple", "friends", "solo", "repeat",
+    ] {
+        let closed = get(&db, &format!("/v1/cities/세비야/picks?view={view}")).await;
+        assert_eq!(closed["view"]["open"], false, "{view}");
+        assert_eq!(closed["view"].get("fewPlaces"), None, "{view}");
+        assert_eq!(ids(&closed), [0; 0], "{view}");
+    }
+    let routes = get(&db, "/v1/cities/세비야/routes").await;
+    assert_eq!(routes["total"], 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_thin_city_fills_its_list_up_to_eight(db: PgPool) {
+    for id in 1..=12 {
+        place(&db, id, &format!("Sight {id}"), "관광명소", 121.5).await;
+    }
+    // The branches of one chain count once.
+    place(&db, 20, "스타벅스 A점", "카페", 121.5).await;
+    place(&db, 21, "스타벅스 B점", "카페", 121.5).await;
+    for i in 0..5 {
+        // 1 has five authors, 20 and 21 have four, the others three.
+        let named: Vec<i32> = match i {
+            0..=2 => (1..=12).chain([20, 21]).collect(),
+            3 => vec![1, 20, 21],
+            _ => vec![1],
+        };
+        article(&db, &format!("p{i}"), None, &["세비야"], &named).await;
+    }
+    let top = get(&db, "/v1/cities/세비야/picks").await;
+    assert_eq!(ids(&top), [1, 20, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(top["view"]["placeCount"], 8);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_shop_or_a_closed_sight_lists_no_city(db: PgPool) {
+    place(&db, 1, "Tower", "관광명소", 121.5).await;
+    place(&db, 2, "G 마트", "쇼핑몰", 121.5).await;
+    place(&db, 3, "Market", "쇼핑몰", 121.5).await;
+    for i in 0..6 {
+        article(&db, &format!("p{i}"), None, &["세비야"], &[1, 2, 3]).await;
+    }
+    assert_eq!(city_names(&db).await, ["세비야"]);
+    let shop = "UPDATE tb_place SET category = '쇼핑몰', name = 'H 마트' WHERE id = 1";
+    let closed = "UPDATE tb_place SET category = '관광명소', name = 'Tower' WHERE id = 1;
+         INSERT INTO tb_place_fact (place_id, kind, text, source_url, source_label, source_kind,
+             checked_on, recheck_on, batch_id, decided_by)
+         VALUES (1, 'closed', '폐업', 'https://example.com', '기사', 'press', '2026-12-27',
+             '2027-03-27', 'b', 'test')";
+    for change in [shop, closed] {
+        sqlx::raw_sql(change).execute(&db).await.unwrap();
+        assert_eq!(city_names(&db).await, [""; 0], "{change}");
+        let picks = get(&db, "/v1/cities/세비야/picks").await;
+        assert_eq!(picks["view"]["open"], false, "{change}");
+        assert_eq!(ids(&picks), [0; 0], "{change}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn well_known_cities_need_less_and_some_areas_are_no_cities(db: PgPool) {
+    for (id, lng) in [(1, 10.0), (2, 20.0), (3, 30.0)] {
+        place(&db, id, &format!("Sight {id}"), "관광명소", lng).await;
+    }
+    for i in 0..6 {
+        article(&db, &format!("n{i}"), None, &["남해"], &[3]).await;
+        if i < 2 {
+            article(&db, &format!("l{i}"), None, &["리스본"], &[1]).await;
+            article(&db, &format!("s{i}"), None, &["셀포스"], &[2]).await;
+        }
+    }
+    assert_eq!(city_names(&db).await, ["리스본"]);
+    for area in ["남해", "셀포스"] {
+        let closed = get(&db, &format!("/v1/cities/{area}/picks")).await;
+        assert_eq!(closed["view"]["open"], false, "{area}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_thin_city_leaves_the_sights_of_a_rich_neighbour(db: PgPool) {
+    seed(&db).await;
+    // 30 km east of the rich city. Sight 1 is in the rich one.
+    place(&db, 101, "Old town", "관광명소", 121.8).await;
+    for i in 0..6 {
+        article(&db, &format!("h{i}"), None, &["호이안"], &[101]).await;
+        article(&db, &format!("h{i}"), None, &["타이베이", "호이안"], &[1]).await;
+    }
+    let top = get(&db, "/v1/cities/호이안/picks").await;
+    assert_eq!(ids(&top), [101]);
+    assert_eq!(top["total"], 1);
+    assert_eq!(city_names(&db).await, ["타이베이", "호이안"]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_place_belongs_to_the_nearest_new_city(db: PgPool) {
+    // Two thin cities, 35 km apart. The mountain is close to Lucerne.
+    place(&db, 1, "Bridge", "관광명소", 121.0).await;
+    place(&db, 2, "Mountain", "관광명소", 121.05).await;
+    place(&db, 3, "Hill", "관광명소", 121.35).await;
+    // The city itself is no place to choose.
+    place(&db, 4, "취리히", "관광명소", 121.35).await;
+    for i in 0..5 {
+        article(&db, &format!("l{i}"), None, &["루체른"], &[1]).await;
+        article(&db, &format!("z{i}"), None, &["취리히"], &[3, 4]).await;
+        let both = ["취리히", "루체른"];
+        article(&db, &format!("b{i}"), None, &both, &[2]).await;
+    }
+    assert_eq!(city_names(&db).await, ["루체른", "취리히"]);
+    let zurich = get(&db, "/v1/cities/취리히/picks").await;
+    assert_eq!(ids(&zurich), [3]);
+    assert_eq!(zurich["total"], 2);
+    assert_eq!(ids(&get(&db, "/v1/cities/루체른/picks").await), [1, 2]);
+}
+
+/// 60 km away: a quarter of those who wrote only about the city must have gone there, and five.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_main_sight_may_be_far_away(db: PgPool) {
+    place(&db, 1, "Castle", "관광명소", 121.0).await;
+    place(&db, 2, "Aquarium", "관광명소", 121.6).await;
+    place(&db, 3, "Restaurant", "식당", 121.6).await;
+    place(&db, 4, "Too far", "관광명소", 122.1).await;
+    for i in 0..20 {
+        let named: &[i32] = if i < 5 { &[1, 2, 3, 4] } else { &[1] };
+        article(&db, &format!("o{i}"), None, &["오키나와"], named).await;
+    }
+    let picks = || get(&db, "/v1/cities/오키나와/picks");
+    assert_eq!(ids(&picks().await), [1, 2]);
+
+    // The authors of articles about more cities do not count for the share.
+    for i in 0..9 {
+        let cities = ["오키나와", "후쿠오카"];
+        article(&db, &format!("m{i}"), None, &cities, &[1]).await;
+    }
+    assert_eq!(ids(&picks().await), [1, 2]);
+    // One more who stays in the city: less than a quarter.
+    article(&db, "o20", None, &["오키나와"], &[1]).await;
+    assert_eq!(ids(&picks().await), [1]);
 }

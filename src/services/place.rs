@@ -16,6 +16,7 @@ use crate::{
     services::{
         city::{self, AUTHOR_SQL, COMPANIONS_SQL, REASON_ORDER_SQL},
         fact,
+        map::MapCache,
         season::{self, Season},
         theme::{self, LINES_SQL},
     },
@@ -332,6 +333,7 @@ pub async fn get_place_mentions(
 /// The page of reasons and articles that comes with the place is the first of the two lists below.
 pub async fn get_place(
     db: &PgPool,
+    map: &MapCache,
     place_id: i32,
     companion: Option<&str>,
 ) -> AppResult<PlaceDetailResponse> {
@@ -363,7 +365,7 @@ pub async fn get_place(
         .await?
         .remove(&place.id)
         .unwrap_or_default();
-    let in_city = city::place_in_city(db, place.id, &ids).await?;
+    let in_city = city::place_in_city(db, map, place.id, &ids).await?;
     let seasons = season::of_places(db, &[place.id], companion)
         .await?
         .remove(&place.id)

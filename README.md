@@ -30,15 +30,31 @@ OAUTH_REDIRECT_BASE=http://localhost:3001
 FRONTEND_REDIRECT_URL=https://aurora.sosin.biz/auth/callback
 LOGIN_PROVIDERS=
 ```
-## Social login
+## Accounts and trips
 
-No screen uses login yet. There is no signup or password login and no bookmark API; their tables stay.
+Sign-up and login take an e-mail address and a password. There is no confirmation mail and no reset by mail: `backend reset-password <e-mail>`, run on the server, sets a temporary password ([DEPLOY.md](DEPLOY.md)).
 
-- `LOGIN_PROVIDERS`: providers whose social login is open, comma-separated: `kakao`, `google`, `naver`. Empty if unset. For any other provider the start and callback requests return 404. An unknown name stops the server at start.
-- `FRONTEND_REDIRECT_URL`: default frontend callback address. `https://aurora.sosin.biz/auth/callback` if unset.
-- `ALLOWED_REDIRECT_URLS`: more allowed callback addresses, comma-separated. Use it for local development.
-- `redirect_uri` is accepted only if it equals one of these strings or `https://aurora.sosin.biz/auth/callback` exactly. Otherwise the start request returns 400.
-- `OAUTH_REDIRECT_BASE`: public base URL of this server. The login must be started on the same host, because a cookie set at the start is checked in the callback.
+- `ALLOWED_ORIGINS`: origins whose pages may change accounts and trips, besides `https://aurora.sosin.biz`. Comma-separated, exact match, without a slash at the end. Use it for local development: `http://localhost:5173`.
+- Every `POST`, `PUT` and `DELETE` below needs an `Origin` header with one of these (403 otherwise) and `Content-Type: application/json` (415 otherwise), also without a body. The routes are not open to other sites by CORS, and no answer may be cached.
+- The session is the cookie `__Host-aurora_session`. It ends 90 days after its last use and at the latest one year after the login. Safari does not store it on `http://localhost`; Chrome and Firefox do.
+- Errors are `{message, error_code}`. Requests without a session answer 401 `UNAUTHORIZED`, a body of another form 400 `BAD_REQUEST`.
+
+| Request | Answer |
+|---|---|
+| `POST /v1/auth/signup` `{email, password}` | 201 `{accountId, email}` and the cookie. 409 `EMAIL_TAKEN`; 422 `INVALID_EMAIL`, `PASSWORD_TOO_SHORT` (under 8 characters), `PASSWORD_TOO_LONG` (over 72 bytes of UTF-8) |
+| `POST /v1/auth/login` `{email, password}` | 200 `{accountId, email}` and the cookie. 401 `WRONG_LOGIN` |
+| `POST /v1/auth/logout` | 204, also without a session |
+| `POST /v1/auth/logout-all` | 204. Ends all sessions of the account, this one too |
+| `GET /v1/me` | 200 `{accountId, email}` |
+| `POST /v1/me/password` `{password, newPassword}` | 204. Ends all other sessions. 403 `WRONG_PASSWORD`; 422 as for the sign-up |
+| `DELETE /v1/me` `{password}` | 204. Removes the account and everything of it. 403 `WRONG_PASSWORD` |
+| `GET /v1/trips` | 200 `{trips: [{id, rev, doc}]}` with an `ETag`. 304 if `If-None-Match` has it |
+| `PUT /v1/trips/:id` `{baseRev, doc}` | 200 `{rev}`, also if the server has the same document already. 409 `TRIP_CHANGED` with `{rev, doc}` of the server, `rev: 0` and `doc: null` if it has none. 413 `TOO_LARGE`; 422 `TOO_MANY_TRIPS`, `TRIPS_TOO_LARGE`, `OLD_TRIP_VERSION` |
+| `DELETE /v1/trips/:id?baseRev=` | 204, also if there is no such trip. 409 like `PUT` |
+
+- Requests with a password: 10 wrong ones per account and 30 per IP in 15 minutes, then 429 `TOO_MANY_ATTEMPTS` with `retryAfter` in seconds and a `Retry-After` header. If too many wait for a hash: 503 `BUSY`.
+- A new trip has `baseRev: 0`. Its `id` has 1 to 40 letters, digits, `-` or `_`. `doc` is an object with the same `id` and `v`, the number of its format, from 1 on. A lower `v` than the stored one is refused.
+- Limits: 128 KB per trip as compact JSON, 100 trips and about 2 MB per account.
 
 ## Development
 

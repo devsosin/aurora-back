@@ -135,22 +135,94 @@ nginx 는 다른 서비스도 함께 처리한다. 그래서 **재시작하지 �
 
 한 번에 5건까지 받고, 그 뒤로는 12초마다 1건을 받는다.
 
-## 쓰지 않는 로그인 API 정리
+### 020 `tb_user_session`, 021 `tb_user_trip`: 이메일 로그인과 일정 저장
 
-마이그레이션이 없고 테이블과 그 안의 내용은 그대로다. 위의 "배포하기" 2번부터 따른다. 서버의 환경변수는 바꾸지 않아도 된다.
+- 테이블 두 개, `tb_user` 의 `trip_rev` 열과 인덱스 하나를 더한다. 있던 계정과 북마크 테이블은 그대로다.
+- 이메일과 비밀번호로 가입하고 로그인한다. 소셜 로그인과 북마크 API 는 없어진다. 지금 화면은 둘 다 쓰지 않는다.
+- **로그인 버튼이 있는 화면보다 먼저** 배포하고, 아래 nginx 설정도 화면보다 먼저 확인한다.
+- `JWT_SECRET`, `JWT_EXPIRY_HOURS`, `LOGIN_PROVIDERS`, `OAUTH_REDIRECT_BASE`, `FRONTEND_REDIRECT_URL`, `ALLOWED_REDIRECT_URLS`, `GOOGLE_CLIENT_*`, `KAKAO_CLIENT_*`, `NAVER_CLIENT_*` 는 더 이상 읽지 않는다. 남아 있어도 서버는 시작한다. 이전 이미지로 돌아가려면 `JWT_SECRET` 이 필요하므로, 되돌릴 일이 없다고 판단한 뒤에 지운다.
+- 새 변수 `ALLOWED_ORIGINS` 는 로컬 개발용이다. 운영에서는 설정하지 않는다.
 
-- 이메일 가입과 로그인(`/v1/auth/signup`, `/v1/auth/login`), 북마크(`/v1/bookmarks*`)가 없어진다. 지금 화면은 쓰지 않는다.
-- 소셜 로그인은 `LOGIN_PROVIDERS` 에 적은 제공자만 열린다. **설정하지 않으면 모두 닫힌다.** `kakao`, `google`, `naver` 가 아닌 이름이 있으면 서버가 시작하지 않는다. compose 파일에 `environment:` 로 하나씩 적는 방식이면, 열 때 그 목록에도 더해야 한다.
-- 앱의 요청 로그에는 경로만 남는다. nginx 접속 기록은 이 배포와 상관없이 지금과 같다.
+#### 배포 전: 있던 계정 세기
 
-배포한 뒤 확인한다. 둘 다 404 여야 한다.
+읽기만 한다.
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' -X POST https://aurora.sosin.biz/v1/auth/signup
-curl -s -o /dev/null -w '%{http_code}\n' https://aurora.sosin.biz/v1/auth/oauth/google
+docker exec -e PGOPTIONS='-c default_transaction_read_only=on' <DB 컨테이너> psql -U <DB 사용자> <DB 이름> -c "
+  SELECT CASE WHEN password_hash IS NULL THEN 'social only' ELSE 'password' END AS kind,
+         oauth_provider, count(*)
+  FROM tb_user GROUP BY 1, 2 ORDER BY 1, 2" -c "
+  SELECT count(*) AS same_address_twice
+  FROM (SELECT 1 FROM tb_user GROUP BY lower(email) HAVING lower(email) IS NOT NULL AND count(*) > 1) t"
 ```
 
-이전 이미지로 돌아가면 없앤 API 가 다시 열린다.
+- `password`: 전에 쓰던 비밀번호로 그대로 로그인한다.
+- `social only`: 로그인할 수 없다. 같은 이메일로 가입하려고 하면 이미 가입된 이메일이라고 나온다. 아래의 임시 비밀번호 명령도 이 계정은 바꾸지 않는다.
+- `same_address_twice`: 대소문자만 다른 이메일로 만든 계정의 수. 0이 아니면 로그인은 비밀번호가 있는 쪽, 그다음 모두 소문자로 저장된 쪽을 쓴다.
+
+#### nginx: 방문자의 IP 넘기기 (처음 한 번)
+
+앱은 비밀번호를 보내는 요청을 IP 마다 15분에 30번까지 받는다. IP 는 **`X-Real-IP` 헤더**에서만 읽는다.
+
+1. 지금 설정에 있는지 본다.
+
+   ```bash
+   docker exec <nginx 컨테이너> nginx -T 2> /dev/null | grep -nE 'location|proxy_pass|proxy_set_header'
+   ```
+
+2. 오로라의 `/v1` 을 처리하는 `location` 안에 아래 줄이 없으면 넣는다. 바깥(`server`)에만 있을 때도, 이 `location` 안에 다른 `proxy_set_header` 가 있으면 물려받지 않으므로 안에 넣는다. 파일을 백업하고 바꾸는 방법은 위의 019 와 같다.
+
+   ```nginx
+   proxy_set_header X-Real-IP $remote_addr;
+   ```
+
+3. `location /v1/auth/ { return 404; }` 를 넣어 두었다면 지운다.
+
+이 줄이 없으면:
+
+- 브라우저가 보낸 `X-Real-IP` 가 그대로 앱에 온다. 값을 바꿔 가며 IP 제한을 피할 수 있다. 계정마다 틀린 비밀번호 10번 제한은 그래도 동작한다.
+- 헤더가 없는 요청은 **모두 한 사람으로** 센다. 전체 방문자가 15분에 30번을 나눠 쓰게 되어 다른 사람의 로그인까지 막힌다.
+
+앞에 CDN 이나 다른 proxy 가 있으면 `$remote_addr` 는 그 서버의 IP 다. 그때는 nginx 의 `real_ip` 설정이 먼저 필요하다.
+
+앱의 포트가 인터넷에 바로 열려 있으면 nginx 를 거치지 않고 헤더를 꾸밀 수 있다. **서버 밖에서** 아래가 실패해야 한다. 포트는 `docker port <백엔드 컨테이너>` 로 본다.
+
+```bash
+curl --max-time 5 http://<서버 주소>:<포트>/v1/reports
+```
+
+#### 배포한 뒤 확인
+
+계정을 만들거나 바꾸지 않는다.
+
+```bash
+docker exec <DB 컨테이너> psql -U <DB 사용자> <DB 이름> -c \
+  "SELECT version, success FROM _sqlx_migrations WHERE version >= 20"                      # 20, 21 이 t
+A=https://aurora.sosin.biz
+curl -s -o /dev/null -w '%{http_code}\n' $A/v1/me                                         # 401
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $A/v1/auth/login                         # 403
+curl -s -o /dev/null -w '%{http_code}\n' -H "Origin: $A" -H 'Content-Type: application/json' \
+  -d '{"email":"nobody@example.com","password":"wrong password"}' $A/v1/auth/login        # 401
+curl -s -o /dev/null -w '%{http_code}\n' $A/v1/auth/oauth/google                          # 404
+```
+
+셋째 요청이 403 이면 nginx 가 `Origin` 헤더를 지우거나 바꾸는 것이다.
+
+#### 비밀번호를 잊은 사람에게 임시 비밀번호 주기
+
+메일 서버가 없어서 사용자가 직접 바꿀 수 없다. 요청한 사람이 그 이메일의 주인인지 **먼저 확인하고** 서버에서 실행한다.
+
+```bash
+docker exec <백엔드 컨테이너> backend reset-password '<이메일>'
+```
+
+- 임시 비밀번호가 한 번만 나온다. 저장하지 않으므로 놓쳤으면 다시 실행한다.
+- 그 사람은 모든 기기에서 로그아웃된다. 일정은 그대로다.
+- 로그인한 뒤 바로 비밀번호를 바꾸라고 알린다.
+- `no account with a password has this address`: 그 이메일의 계정이 없거나, 비밀번호가 없는 옛 계정이다. 아무것도 바뀌지 않는다.
+- 틀린 비밀번호를 10번 넣어 막힌 이메일은 임시 비밀번호로도 최대 15분을 기다려야 한다. 이 횟수는 메모리에만 있다.
+
+이전 이미지로 돌아가면 새 로그인과 일정 저장이 멈추고, 전의 로그인 API 가 다시 열린다. 테이블과 내용은 그대로 두면 된다. 다시 새 이미지로 바꾸면 로그인과 일정이 이어진다.
 
 ## 되돌리기
 
@@ -168,7 +240,7 @@ I=ghcr.io/devsosin/aurora-back; docker pull $I:<이전 SHA> && docker tag $I:<�
 1. 지금 쓰는 compose 파일을 복사해 둔다.
 2. 백엔드 서비스에서 `build:` 를 지우고 `image: ghcr.io/devsosin/aurora-back:production` 으로 바꾼다. DB 서비스는 건드리지 않는다.
 3. 앱은 컨테이너 안에서 3000 번 포트를 쓴다. `ports:` 의 왼쪽(호스트) 번호는 nginx 가 보는 지금 값을 유지한다.
-4. 환경변수가 모두 들어가는지 확인한다. 필수는 `DATABASE_URL`, `JWT_SECRET` 이고 나머지는 `README.md` 와 예시 환경 파일에 있다. `JWT_SECRET` 이 바뀌면 모든 사용자가 다시 로그인해야 한다. 예전 이미지 안에 환경 파일이 들어 있었다면 그 값을 서버로 옮겨야 한다.
+4. 환경변수가 모두 들어가는지 확인한다. 필수는 `DATABASE_URL` 하나이고 나머지는 `README.md` 와 예시 환경 파일에 있다. 예전 이미지 안에 환경 파일이 들어 있었다면 그 값을 서버로 옮겨야 한다.
 
 ## GitHub 설정
 

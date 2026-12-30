@@ -23,12 +23,6 @@ const MAX_WAIT: Duration = Duration::from_secs(10);
 
 pub struct Hashing(Arc<Semaphore>);
 
-impl Default for Hashing {
-    fn default() -> Self {
-        Hashing(Arc::new(Semaphore::new(MAX_HASHING)))
-    }
-}
-
 impl Hashing {
     pub async fn hash(&self, password: String) -> AppResult<String> {
         self.run(move || bcrypt::hash(password, COST))
@@ -68,6 +62,12 @@ impl Hashing {
         .await
         .context("password hashing stopped")
         .map_err(Into::into)
+    }
+}
+
+impl Default for Hashing {
+    fn default() -> Self {
+        Hashing(Arc::new(Semaphore::new(MAX_HASHING)))
     }
 }
 

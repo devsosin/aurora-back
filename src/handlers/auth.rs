@@ -16,9 +16,9 @@ use crate::{
     AppState,
 };
 
-type SetCookie = AppendHeaders<[(HeaderName, String); 1]>;
-
 const COOKIE_MAX_AGE_SECS: u32 = MAX_SESSION_DAYS as u32 * 24 * 60 * 60;
+
+type SetCookie = AppendHeaders<[(HeaderName, String); 1]>;
 
 pub async fn signup(
     State(state): State<AppState>,

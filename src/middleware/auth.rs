@@ -26,6 +26,68 @@ const CLIENT_IP_HEADER: &str = "x-real-ip";
 /// All requests without a usable IP share one limit.
 const UNKNOWN_CLIENT: &str = "unknown";
 
+/// A logged-in request; any other answers 401.
+pub struct Session {
+    pub user_id: i64,
+    pub token: TokenHash,
+}
+
+#[async_trait]
+impl FromRequestParts<AppState> for Session {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let token = session_token(&parts.headers).ok_or_else(logged_out)?;
+        let user_id = services::auth::find_session(&state.db, &token)
+            .await?
+            .ok_or_else(logged_out)?;
+        Ok(Session { user_id, token })
+    }
+}
+
+pub fn logged_out() -> AppError {
+    AppError::Unauthorized("로그인이 필요해요.".to_owned())
+}
+
+pub fn session_token(headers: &HeaderMap) -> Option<TokenHash> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, _)| *name == SESSION_COOKIE)
+        .map(|(_, value)| TokenHash::of(value))
+}
+
+/// What the attempts of one visitor are counted by.
+pub struct Client(pub String);
+
+#[async_trait]
+impl<S: Send + Sync> FromRequestParts<S> for Client {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .headers
+            .get(CLIENT_IP_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse().ok());
+        Ok(Client(ip.map_or(UNKNOWN_CLIENT.to_owned(), client_key)))
+    }
+}
+
+/// One connection usually has a whole /64 of IPv6.
+fn client_key(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => Ipv6Addr::from(u128::from(ip) >> 64 << 64).to_string(),
+    }
+}
+
 /// For every route that uses the cookie. `SameSite` alone lets the other subdomains in.
 pub async fn own_page_only(
     State(state): State<AppState>,
@@ -66,73 +128,11 @@ fn check_change(state: &AppState, request: &Request) -> AppResult<()> {
     Ok(())
 }
 
-/// A logged-in request; any other answers 401.
-pub struct Session {
-    pub user_id: i64,
-    pub token: TokenHash,
-}
-
-#[async_trait]
-impl FromRequestParts<AppState> for Session {
-    type Rejection = AppError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &AppState,
-    ) -> Result<Self, Self::Rejection> {
-        let token = session_token(&parts.headers).ok_or_else(logged_out)?;
-        let user_id = services::auth::find_session(&state.db, &token)
-            .await?
-            .ok_or_else(logged_out)?;
-        Ok(Session { user_id, token })
-    }
-}
-
-pub fn logged_out() -> AppError {
-    AppError::Unauthorized("로그인이 필요해요.".to_owned())
-}
-
-pub fn session_token(headers: &HeaderMap) -> Option<TokenHash> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == SESSION_COOKIE)
-        .map(|(_, value)| TokenHash::of(value))
-}
-
 /// An empty value with an age of 0 removes the cookie.
 pub fn session_cookie(value: &str, max_age_secs: u32) -> String {
     format!(
         "{SESSION_COOKIE}={value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={max_age_secs}"
     )
-}
-
-/// What the attempts of one visitor are counted by.
-pub struct Client(pub String);
-
-#[async_trait]
-impl<S: Send + Sync> FromRequestParts<S> for Client {
-    type Rejection = Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        let ip = parts
-            .headers
-            .get(CLIENT_IP_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse().ok());
-        Ok(Client(ip.map_or(UNKNOWN_CLIENT.to_owned(), client_key)))
-    }
-}
-
-/// One connection usually has a whole /64 of IPv6.
-fn client_key(ip: IpAddr) -> String {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => ip.to_string(),
-        IpAddr::V6(ip) => Ipv6Addr::from(u128::from(ip) >> 64 << 64).to_string(),
-    }
 }
 
 #[cfg(test)]

@@ -26,16 +26,6 @@ pub struct LoginLimits {
     pub hashing: Hashing,
 }
 
-impl Default for LoginLimits {
-    fn default() -> Self {
-        LoginLimits {
-            accounts: Limit::new(ACCOUNT_ATTEMPTS, MAX_KEYS),
-            clients: Limit::new(CLIENT_ATTEMPTS, MAX_KEYS),
-            hashing: Hashing::default(),
-        }
-    }
-}
-
 impl LoginLimits {
     /// Counts a request of this IP.
     pub fn client(&self, client: &str) -> AppResult<()> {
@@ -50,6 +40,16 @@ impl LoginLimits {
     /// The password was right.
     pub fn forget_account(&self, account: &str) {
         self.accounts.forget(account);
+    }
+}
+
+impl Default for LoginLimits {
+    fn default() -> Self {
+        LoginLimits {
+            accounts: Limit::new(ACCOUNT_ATTEMPTS, MAX_KEYS),
+            clients: Limit::new(CLIENT_ATTEMPTS, MAX_KEYS),
+            hashing: Hashing::default(),
+        }
     }
 }
 

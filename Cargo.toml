@@ -25,8 +25,16 @@ tower-http = { version = "0.5", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = { version = "0.4", features = ["serde"] }
+bcrypt = "0.15"
+sha2 = "0.10"
 dotenvy = "0.15"
 rand = "0.8"
+
+# A password hash is made slow on purpose; without this the tests take minutes.
+[profile.dev.package.bcrypt]
+opt-level = 3
+[profile.dev.package.blowfish]
+opt-level = 3
 
 [dev-dependencies]
 urlencoding = "2"

@@ -1,7 +1,10 @@
 pub mod article;
+pub mod auth;
 pub mod city;
 pub mod fact;
+pub mod limit;
 pub mod map;
+pub mod password;
 pub mod place;
 pub mod report;
 pub mod season;

@@ -1,14 +1,35 @@
 use axum::{
-    extract::Request,
+    extract::{DefaultBodyLimit, Request},
+    middleware::from_fn_with_state,
     routing::{get, post},
     Router,
 };
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
-use crate::{handlers, AppState};
+use crate::{handlers, middleware::auth::own_page_only, AppState};
+
+/// An address and two passwords fit many times.
+const MAX_ACCOUNT_BODY: usize = 4 * 1024;
 
 pub fn create_router(state: AppState) -> Router {
-    Router::new()
+    // Accounts: only for our own pages, so without CORS
+    let own = Router::new()
+        .route("/v1/auth/signup", post(handlers::auth::signup))
+        .route("/v1/auth/login", post(handlers::auth::login))
+        .route("/v1/auth/logout", post(handlers::auth::logout))
+        .route(
+            "/v1/auth/logout-all",
+            post(handlers::auth::logout_everywhere),
+        )
+        .route(
+            "/v1/me",
+            get(handlers::auth::get_me).delete(handlers::auth::delete_me),
+        )
+        .route("/v1/me/password", post(handlers::auth::change_password))
+        .layer(DefaultBodyLimit::max(MAX_ACCOUNT_BODY))
+        .route_layer(from_fn_with_state(state.clone(), own_page_only));
+
+    let public = Router::new()
         // Articles
         .route(
             "/v1/articles/search",
@@ -52,7 +73,11 @@ pub fn create_router(state: AppState) -> Router {
             post(handlers::report::create_report),
         )
         .route("/v1/reports", get(handlers::report::list_reports))
-        // The query of a request can hold codes and tokens, so only the path is logged.
+        .layer(CorsLayer::permissive());
+
+    public
+        .merge(own)
+        // Only the path is logged, never the query.
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &Request| {
                 // The target of the default span, so that the same log filters show it.
@@ -65,6 +90,5 @@ pub fn create_router(state: AppState) -> Router {
                 )
             }),
         )
-        .layer(CorsLayer::permissive())
         .with_state(state)
 }

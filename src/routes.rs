@@ -1,7 +1,7 @@
 use axum::{
     extract::{DefaultBodyLimit, Request},
     middleware::from_fn_with_state,
-    routing::{get, post},
+    routing::{get, post, put},
     Router,
 };
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
@@ -10,9 +10,11 @@ use crate::{handlers, middleware::auth::own_page_only, AppState};
 
 /// An address and two passwords fit many times.
 const MAX_ACCOUNT_BODY: usize = 4 * 1024;
+/// More than the limit of a trip, because the text of the request can be written less compactly.
+const MAX_TRIP_BODY: usize = 256 * 1024;
 
 pub fn create_router(state: AppState) -> Router {
-    // Accounts: only for our own pages, so without CORS
+    // Accounts and their trips: only for our own pages, so without CORS
     let own = Router::new()
         .route("/v1/auth/signup", post(handlers::auth::signup))
         .route("/v1/auth/login", post(handlers::auth::login))
@@ -27,6 +29,15 @@ pub fn create_router(state: AppState) -> Router {
         )
         .route("/v1/me/password", post(handlers::auth::change_password))
         .layer(DefaultBodyLimit::max(MAX_ACCOUNT_BODY))
+        .merge(
+            Router::new()
+                .route("/v1/trips", get(handlers::trip::list_trips))
+                .route(
+                    "/v1/trips/:id",
+                    put(handlers::trip::save_trip).delete(handlers::trip::delete_trip),
+                )
+                .layer(DefaultBodyLimit::max(MAX_TRIP_BODY)),
+        )
         .route_layer(from_fn_with_state(state.clone(), own_page_only));
 
     let public = Router::new()

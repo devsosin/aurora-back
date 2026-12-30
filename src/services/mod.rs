@@ -9,3 +9,4 @@ pub mod place;
 pub mod report;
 pub mod season;
 pub mod theme;
+pub mod trip;

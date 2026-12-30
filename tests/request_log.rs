@@ -1,5 +1,5 @@
-//! Request logs name the path, never the query string. One test only: it sets the
-//! log subscriber of its thread.
+//! What the logs never hold: the query string, addresses, passwords, cookies and trips. Each test
+//! sets the log subscriber of its thread.
 
 mod common;
 
@@ -8,11 +8,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use axum::{body::Body, http::Request};
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode},
+};
+use serde_json::json;
 use sqlx::PgPool;
 use tracing_subscriber::EnvFilter;
 
-use common::{app, send, test_config};
+use common::{app, send, test_config, Browser};
 
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
@@ -65,5 +69,60 @@ async fn request_log_has_the_path_without_the_query() {
                 "{filter}: {hidden} is logged\n{text}"
             );
         }
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn no_log_has_an_address_a_password_a_cookie_or_a_trip(db: PgPool) {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new("trace"))
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let mut browser = Browser::new(app(db.clone(), test_config()));
+    let mut cookies = Vec::new();
+    let account = |password: &str| json!({ "email": "hidden@example.com", "password": password });
+    for (uri, password, status) in [
+        ("/v1/auth/signup", "hidden-pass", StatusCode::CREATED),
+        ("/v1/auth/signup", "hidden-pass", StatusCode::CONFLICT),
+        ("/v1/auth/login", "hidden-wrong", StatusCode::UNAUTHORIZED),
+        ("/v1/auth/login", "hidden-pass", StatusCode::OK),
+    ] {
+        let reply = browser.send(Method::POST, uri, account(password)).await;
+        assert_eq!(reply.status, status, "{}", reply.body);
+        cookies.extend(browser.cookie.clone());
+    }
+    let trip =
+        |id: &str, name: &str| json!({ "baseRev": 0, "doc": { "v": 1, "id": id, "name": name } });
+    for (id, name, status) in [
+        ("a", "hidden-trip", StatusCode::OK),
+        ("a", "hidden-other", StatusCode::CONFLICT),
+        // PostgreSQL refuses this one and quotes it.
+        ("b", "hidden-\0", StatusCode::BAD_REQUEST),
+    ] {
+        let uri = format!("/v1/trips/{id}");
+        let reply = browser.send(Method::PUT, &uri, trip(id, name)).await;
+        assert_eq!(reply.status, status, "{}", reply.body);
+    }
+    // A failure is logged with its cause.
+    sqlx::query("DROP TABLE tb_user_trip")
+        .execute(&db)
+        .await
+        .unwrap();
+    let reply = browser
+        .send(Method::PUT, "/v1/trips/c", trip("c", "hidden-lost"))
+        .await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    for shown in ["/v1/auth/login", "/v1/trips/a", "Internal error"] {
+        assert!(text.contains(shown), "{shown} is missing\n{text}");
+    }
+    for hidden in cookies.iter().map(String::as_str).chain(["hidden"]) {
+        assert!(!text.contains(hidden), "{hidden} is logged\n{text}");
     }
 }

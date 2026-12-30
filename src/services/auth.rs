@@ -1,21 +1,33 @@
 //! Accounts with e-mail and password, and their sessions.
 //!
-//! An account from before keeps its row. It logs in with its password; one that only had a social
-//! link has none, so it cannot, and its address stays taken.
+//! An address is proven with a code before anything is created or changed for it.
+//!
+//! An account from before keeps its row and logs in with its password, although nobody proved its
+//! address: a login shows only what belongs to that account. The owner of the address can take it
+//! over with a new password, which ends all sessions. One that only had a social link sets its first
+//! password the same way.
+
+use std::sync::Arc;
 
 use anyhow::Context;
 use axum::http::StatusCode;
-use rand::{distributions::Uniform, Rng};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 
 use crate::{
-    dto::auth::{AccountResponse, ChangePasswordRequest, Credentials},
+    dto::auth::{
+        AccountResponse, ChangePasswordRequest, CodeRequest, CodeSentResponse, Credentials,
+        ResetPasswordRequest, SignupRequest,
+    },
     error::{AppError, AppResult},
     middleware::auth::{logged_out, Session},
     services::{
+        consent::{self, Source},
+        letter::Letter,
         limit::LoginLimits,
-        password::{self, Hashing},
+        mail::{MailError, Mailer},
+        mail_code::{self, Started, Waiting},
+        password,
     },
 };
 
@@ -26,9 +38,9 @@ pub const MAX_SESSION_DAYS: i32 = 365;
 
 const MAX_EMAIL_CHARS: usize = 254;
 
-const TEMPORARY_PASSWORD_CHARS: usize = 16;
-/// Without those that look alike
-const TEMPORARY_PASSWORD_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+/// What the mails of a mailbox are counted by
+const SIGNUP: &str = "signup";
+const NEW_PASSWORD: &str = "password";
 
 /// The only form in which the value of a session cookie is stored.
 pub struct TokenHash([u8; 32]);
@@ -49,33 +61,79 @@ struct Login {
     password_hash: Option<String>,
 }
 
-/// Returns the account and the value for the session cookie.
-pub async fn signup(
+/// Creates nothing but a sign-up that waits for its code. Whether the address has an account is told
+/// only in the mail: both ways do the same work and send one.
+pub async fn start_signup(
     db: &PgPool,
     limits: &LoginLimits,
+    mailer: Option<&Mailer>,
     client: &str,
-    request: Credentials,
-) -> AppResult<(AccountResponse, String)> {
+    request: SignupRequest,
+) -> AppResult<CodeSentResponse> {
+    let mailer = mailer.ok_or_else(signup_closed)?;
     let email = normalize_email(&request.email);
     check_new_email(&email)?;
     password::check_new(&request.password)?;
+    let ad_wording = match request.ad_consent_version {
+        Some(version) => Some(consent::check_version(version)?),
+        None => None,
+    };
     limits.client(client)?;
-    if find_login(db, &email).await?.is_some() {
-        return Err(email_taken());
-    }
+    limits.mail(client, SIGNUP, &email)?;
     let hash = limits.hashing.hash(request.password).await?;
 
+    let is_free = find_login(db, &email).await?.is_none();
+    let waiting = Waiting::Signup {
+        password_hash: &hash,
+        ad_wording,
+    };
+    let started = mail_code::start(db, &email, waiting, is_free).await?;
+    if let Err(e) = send_signup_mail(db, mailer, &email, &started, is_free).await {
+        // The person sends the form again.
+        mail_code::forget(db, &started.id).await?;
+        return Err(e.into());
+    }
+    Ok(started.response())
+}
+
+pub async fn resend_signup_code(
+    db: &PgPool,
+    limits: &LoginLimits,
+    mailer: Option<&Mailer>,
+    client: &str,
+    request_id: &str,
+) -> AppResult<CodeSentResponse> {
+    let mailer = mailer.ok_or_else(signup_closed)?;
+    let email = mail_code::signup_email(db, request_id).await?;
+    limits.mail(client, SIGNUP, &email)?;
+    let is_free = find_login(db, &email).await?.is_none();
+    let started = mail_code::renew(db, request_id, is_free).await?;
+    send_signup_mail(db, mailer, &email, &started, is_free).await?;
+    Ok(started.response())
+}
+
+/// Returns the new account and the value for the session cookie.
+pub async fn finish_signup(
+    db: &PgPool,
+    mailer: Option<Arc<Mailer>>,
+    request: CodeRequest,
+) -> AppResult<(AccountResponse, String)> {
+    let proven = mail_code::check(db, &request.request_id, &request.code, true).await?;
+    let hash = proven.password_hash.context("a sign-up has a password")?;
+
     let mut tx = db.begin().await?;
+    mail_code::use_up(&mut tx, &request.request_id).await?;
     // The column must be filled. Nobody sees this name.
     let nickname = format!("여행자_{:08x}", rand::random::<u32>());
     let id: Option<i64> = sqlx::query_scalar(
-        "INSERT INTO tb_user (email, oauth_provider, oauth_id, nickname, password_hash)
-         SELECT $1, 'local', $2, $3, $4
+        "INSERT INTO tb_user
+             (email, oauth_provider, oauth_id, nickname, password_hash, email_verified_at)
+         SELECT $1, 'local', $2, $3, $4, NOW()
          WHERE NOT EXISTS (SELECT 1 FROM tb_user WHERE lower(email) = $1)
          ON CONFLICT DO NOTHING
          RETURNING id",
     )
-    .bind(&email)
+    .bind(&proven.email)
     .bind(random_hex())
     .bind(nickname)
     .bind(&hash)
@@ -83,16 +141,98 @@ pub async fn signup(
     .await
     .context("account insert failed")?;
     let id = id.ok_or_else(email_taken)?;
+    if let Some(wording) = &proven.ad_wording {
+        // Decided when the form was sent, not when the code was typed.
+        let decided_at = proven.created_at;
+        consent::record(&mut tx, id, true, wording, Source::Signup, decided_at).await?;
+    }
     let token = start_session(&mut tx, id, &hash)
         .await?
         .ok_or_else(wrong_login)?;
     tx.commit().await?;
 
-    let account = AccountResponse {
-        account_id: id,
-        email,
+    // With a consent, the task for its result sends the welcome too.
+    if let (Some(mailer), None) = (mailer, &proven.ad_wording) {
+        let db = db.clone();
+        tokio::spawn(async move { mailer.send(&db, &proven.email, &Letter::welcome()).await });
+    }
+    Ok((get_account(db, id).await?, token))
+}
+
+/// The answer, also about a mail server that does not work, is the same without an account. So the
+/// mail itself is sent after it.
+pub async fn send_password_code(
+    db: &PgPool,
+    limits: &LoginLimits,
+    mailer: Option<Arc<Mailer>>,
+    client: &str,
+    email: &str,
+) -> AppResult<CodeSentResponse> {
+    let mailer = mailer.ok_or(AppError::Refused {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "MAIL_CLOSED",
+        message: "지금은 비밀번호를 다시 설정할 수 없어요.",
+    })?;
+    let email = normalize_email(email);
+    check_new_email(&email)?;
+    limits.mail(client, NEW_PASSWORD, &email)?;
+    mailer.check(db).await?;
+
+    let login = find_login(db, &email).await?;
+    let waiting = Waiting::NewPassword {
+        user_id: login.as_ref().map(|login| login.id),
     };
-    Ok((account, token))
+    let started = mail_code::start(db, &email, waiting, login.is_some()).await?;
+    if let Some(login) = login {
+        let db = db.clone();
+        let letter = Letter::password_code(&started.code);
+        tokio::spawn(async move { mailer.send(&db, &login.email, &letter).await });
+    }
+    Ok(started.response())
+}
+
+/// Sets the first password too, for an account that only had a social link: the code proves that the
+/// address is theirs. Ends all sessions and returns the value for the cookie of a new one.
+pub async fn reset_password(
+    db: &PgPool,
+    limits: &LoginLimits,
+    request: ResetPasswordRequest,
+) -> AppResult<(AccountResponse, String)> {
+    password::check_new(&request.new_password)?;
+    let proven = mail_code::check(db, &request.request_id, &request.code, false).await?;
+    let id = proven.user_id.context("a sent code has an account")?;
+    let hash = limits.hashing.hash(request.new_password).await?;
+
+    let mut tx = db.begin().await?;
+    mail_code::use_up(&mut tx, &request.request_id).await?;
+    sqlx::query(
+        "UPDATE tb_user SET password_hash = $2,
+             email_verified_at = COALESCE(email_verified_at, NOW())
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&hash)
+    .execute(&mut *tx)
+    .await
+    .context("password update failed")?;
+    for old in [
+        "DELETE FROM tb_user_session WHERE user_id = $1",
+        "DELETE FROM tb_mail_code WHERE user_id = $1",
+    ] {
+        sqlx::query(old)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .context("session delete failed")?;
+    }
+    let token = start_session(&mut tx, id, &hash)
+        .await?
+        .ok_or_else(wrong_login)?;
+    tx.commit().await?;
+
+    limits.forget_account(&proven.email);
+    limits.forget_account(&account_key(id));
+    Ok((get_account(db, id).await?, token))
 }
 
 /// Returns the account and the value for the session cookie. The answer is the same, and takes as
@@ -124,23 +264,23 @@ pub async fn login(
     let token = start_session(&mut *db.acquire().await?, login.id, &hash)
         .await?
         .ok_or_else(wrong_login)?;
-    let account = AccountResponse {
-        account_id: login.id,
-        email: login.email,
-    };
-    Ok((account, token))
+    Ok((get_account(db, login.id).await?, token))
 }
 
 pub async fn get_account(db: &PgPool, user_id: i64) -> AppResult<AccountResponse> {
-    let email: Option<String> = sqlx::query_scalar("SELECT email FROM tb_user WHERE id = $1")
-        .bind(user_id)
-        .fetch_optional(db)
-        .await
-        .context("account query failed")?;
-    Ok(AccountResponse {
-        account_id: user_id,
-        email: email.ok_or_else(logged_out)?,
-    })
+    let account: Option<AccountResponse> = sqlx::query_as(
+        "SELECT u.id AS account_id, u.email, u.email_verified_at IS NOT NULL AS email_verified,
+                COALESCE(c.agreed, FALSE) AS ad_consent, c.decided_at AS ad_consent_changed_at
+         FROM tb_user u
+         LEFT JOIN LATERAL (SELECT agreed, decided_at FROM tb_ad_consent
+                            WHERE user_id = u.id ORDER BY id DESC LIMIT 1) c ON TRUE
+         WHERE u.id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(db)
+    .await
+    .context("account query failed")?;
+    account.ok_or_else(logged_out)
 }
 
 /// Ends all other sessions of the account.
@@ -154,13 +294,14 @@ pub async fn change_password(
     password::check_new(&request.new_password)?;
     let old = check_password(db, limits, client, session.user_id, request.password).await?;
     let new = limits.hashing.hash(request.new_password).await?;
-    if !replace_password(db, session.user_id, &old, &new, Some(&session.token)).await? {
+    if !replace_password(db, session.user_id, &old, &new, &session.token).await? {
         return Err(wrong_password());
     }
     Ok(())
 }
 
-/// Everything of the person hangs on the row of the account and goes with it, in one statement.
+/// Everything of the person hangs on the row of the account and goes with it, the consents too: the law
+/// names no time for which they must stay. Only waiting sign-ups have nothing but the address.
 pub async fn delete_account(
     db: &PgPool,
     limits: &LoginLimits,
@@ -169,35 +310,23 @@ pub async fn delete_account(
     password: String,
 ) -> AppResult<()> {
     let hash = check_password(db, limits, client, user_id, password).await?;
-    let deleted = sqlx::query("DELETE FROM tb_user WHERE id = $1 AND password_hash = $2")
-        .bind(user_id)
-        .bind(hash)
-        .execute(db)
-        .await
-        .context("account delete failed")?
-        .rows_affected();
-    if deleted == 0 {
+    let deleted: Option<String> = sqlx::query_scalar(
+        "WITH account AS (
+             DELETE FROM tb_user WHERE id = $1 AND password_hash = $2 RETURNING email
+         ), waiting AS (
+             DELETE FROM tb_mail_code WHERE email = (SELECT lower(email) FROM account)
+         )
+         SELECT email FROM account",
+    )
+    .bind(user_id)
+    .bind(hash)
+    .fetch_optional(db)
+    .await
+    .context("account delete failed")?;
+    if deleted.is_none() {
         return Err(wrong_password());
     }
     Ok(())
-}
-
-/// For the operator: sets and returns a temporary password and ends all sessions. `None` if no
-/// account with a password has this address.
-pub async fn reset_password(db: &PgPool, email: &str) -> AppResult<Option<String>> {
-    let login = find_login(db, &normalize_email(email)).await?;
-    let Some((id, old)) = login.and_then(|l| Some((l.id, l.password_hash?))) else {
-        return Ok(None);
-    };
-    let letters = Uniform::from(0..TEMPORARY_PASSWORD_ALPHABET.len());
-    let temporary: String = rand::thread_rng()
-        .sample_iter(letters)
-        .take(TEMPORARY_PASSWORD_CHARS)
-        .map(|i| char::from(TEMPORARY_PASSWORD_ALPHABET[i]))
-        .collect();
-    let new = Hashing::default().hash(temporary.clone()).await?;
-    let replaced = replace_password(db, id, &old, &new, None).await?;
-    Ok(replaced.then_some(temporary))
 }
 
 /// The account of a session that has not ended. Notes the day of its use.
@@ -242,16 +371,34 @@ pub async fn end_all_sessions(db: &PgPool, user_id: i64) -> AppResult<()> {
     Ok(())
 }
 
+async fn send_signup_mail(
+    db: &PgPool,
+    mailer: &Mailer,
+    email: &str,
+    started: &Started,
+    is_free: bool,
+) -> Result<(), MailError> {
+    let letter = if is_free {
+        Letter::signup_code(&started.code)
+    } else {
+        Letter::account_exists()
+    };
+    mailer.send(db, email, &letter).await
+}
+
 fn normalize_email(email: &str) -> String {
     email.trim().to_lowercase()
 }
 
-/// Only what cannot be an address: nothing is ever sent to it.
+/// What a mail can be sent to
 fn check_new_email(email: &str) -> AppResult<()> {
     let has_two_parts = email.split_once('@').is_some_and(|(name, domain)| {
         !name.is_empty() && !domain.contains('@') && domain.split('.').all(|part| !part.is_empty())
     });
-    let is_plain = !email.chars().any(|c| c.is_whitespace() || c.is_control());
+    // Quotes, `\` and `[` spell one mailbox in ever new ways, each with its own limit of mails.
+    let is_plain = email.is_ascii()
+        && !email.contains(['"', '\\', '['])
+        && email.parse::<lettre::Address>().is_ok();
     let has_dot = email
         .rsplit('@')
         .next()
@@ -299,7 +446,7 @@ async fn check_password(
 ) -> AppResult<String> {
     limits.client(client)?;
     // Not the key of the login: wrong logins of others must not stop the owner here.
-    let account = format!("account {user_id}");
+    let account = account_key(user_id);
     limits.account(&account)?;
     let hash: Option<String> =
         sqlx::query_scalar::<_, Option<String>>("SELECT password_hash FROM tb_user WHERE id = $1")
@@ -321,7 +468,7 @@ async fn replace_password(
     user_id: i64,
     old: &str,
     new: &str,
-    keep: Option<&TokenHash>,
+    keep: &TokenHash,
 ) -> AppResult<bool> {
     let mut tx = db.begin().await?;
     let replaced =
@@ -336,14 +483,18 @@ async fn replace_password(
     if replaced == 0 {
         return Ok(false);
     }
-    sqlx::query(
-        "DELETE FROM tb_user_session WHERE user_id = $1 AND token_hash IS DISTINCT FROM $2",
-    )
-    .bind(user_id)
-    .bind(keep.map(TokenHash::bytes))
-    .execute(&mut *tx)
-    .await
-    .context("session delete failed")?;
+    sqlx::query("DELETE FROM tb_user_session WHERE user_id = $1 AND token_hash <> $2")
+        .bind(user_id)
+        .bind(keep.bytes())
+        .execute(&mut *tx)
+        .await
+        .context("session delete failed")?;
+    // A code for a new password that was asked for before is of no use any more.
+    sqlx::query("DELETE FROM tb_mail_code WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .context("code delete failed")?;
     tx.commit().await?;
     Ok(true)
 }
@@ -384,7 +535,7 @@ async fn delete_old_sessions(db: &PgPool) -> AppResult<()> {
 }
 
 /// 32 random bytes
-fn random_hex() -> String {
+pub fn random_hex() -> String {
     format!(
         "{:032x}{:032x}",
         rand::random::<u128>(),
@@ -392,11 +543,24 @@ fn random_hex() -> String {
     )
 }
 
+/// What wrong passwords of someone who is logged in are counted by
+fn account_key(user_id: i64) -> String {
+    format!("account {user_id}")
+}
+
+fn signup_closed() -> AppError {
+    AppError::Refused {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "SIGNUP_CLOSED",
+        message: "지금은 가입할 수 없어요.",
+    }
+}
+
 fn email_taken() -> AppError {
     AppError::Refused {
         status: StatusCode::CONFLICT,
         code: "EMAIL_TAKEN",
-        message: "이미 가입된 이메일이에요.",
+        message: "이미 가입한 이메일이에요.",
     }
 }
 
@@ -428,14 +592,30 @@ mod tests {
 
     #[test]
     fn refuses_what_is_no_address() {
-        let longest = format!("{}@example.com", "a".repeat(242));
+        // 254 characters: a name has at most 64, a part of the domain at most 63.
+        let [a, b, c, d] = [("a", 64), ("b", 63), ("c", 63), ("d", 57)].map(|(s, n)| s.repeat(n));
+        let longest = format!("{a}@{b}.{c}.{d}.com");
         for fine in ["a@b.co", "first.last+tag@mail.example.com", &longest] {
             assert!(check_new_email(fine).is_ok(), "{fine}");
         }
-        let too_long = format!("a{longest}");
+        let too_long = format!("{a}@{b}.{c}.{d}d.com");
         for refused in [
-            "", "user", "@b.co", "a@", "a@b", "a@b..co", "a@.co", "a@b.", "a@b@c.co", "a b@c.co",
-            "a\0@b.co", &too_long,
+            "",
+            "user",
+            "@b.co",
+            "a@",
+            "a@b",
+            "a@b..co",
+            "a@.co",
+            "a@b.",
+            "a@b@c.co",
+            "a b@c.co",
+            "가@b.co",
+            "a\0@b.co",
+            "\"a\"@b.co",
+            "a\\b@c.co",
+            "a@[1.2.3.4]",
+            &too_long,
         ] {
             assert!(check_new_email(refused).is_err(), "{refused}");
         }

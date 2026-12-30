@@ -1,12 +1,16 @@
 // Each test binary uses its own part of these helpers.
 #![allow(dead_code)]
 
+pub mod post;
+
+use std::sync::Arc;
+
 use axum::{
     body::{to_bytes, Body},
     http::{header, request::Builder, HeaderMap, Method, Request, Response, StatusCode},
     Router,
 };
-use backend::{config::AppConfig, routes, AppState};
+use backend::{config::AppConfig, routes, services::mail::Mailer, AppState};
 use serde_json::Value;
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -18,12 +22,23 @@ pub fn test_config() -> AppConfig {
     }
 }
 
+/// Without mail
 pub fn app(db: PgPool, config: AppConfig) -> Router {
+    app_with(db, config, None)
+}
+
+pub fn app_with_mail(db: &PgPool, mailer: Arc<Mailer>) -> Router {
+    app_with(db.clone(), test_config(), Some(mailer))
+}
+
+fn app_with(db: PgPool, config: AppConfig, mailer: Option<Arc<Mailer>>) -> Router {
     routes::create_router(AppState {
         db,
         config,
         map: Default::default(),
         limits: Default::default(),
+        mailer,
+        notices: Default::default(),
     })
 }
 

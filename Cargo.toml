@@ -29,6 +29,9 @@ bcrypt = "0.15"
 sha2 = "0.10"
 dotenvy = "0.15"
 rand = "0.8"
+subtle = "2"
+# Only SMTP over the OpenSSL that sqlx already uses
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-native-tls"] }
 
 # A password hash is made slow on purpose; without this the tests take minutes.
 [profile.dev.package.bcrypt]
@@ -39,3 +42,7 @@ opt-level = 3
 [dev-dependencies]
 urlencoding = "2"
 tower = { version = "0.4", features = ["util"] }
+# The fake mail server, with a certificate made for each test. All are in the tree already.
+openssl = "0.10"
+native-tls = "0.2"
+tokio-native-tls = "0.3"

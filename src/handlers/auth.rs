@@ -6,7 +6,11 @@ use axum::{
 };
 
 use crate::{
-    dto::auth::{AccountResponse, ChangePasswordRequest, Credentials, DeleteAccountRequest},
+    dto::auth::{
+        AccountResponse, ChangePasswordRequest, CodeRequest, CodeSentResponse, Credentials,
+        DeleteAccountRequest, PasswordCodeRequest, ResendRequest, ResetPasswordRequest,
+        SignupRequest,
+    },
     error::AppResult,
     middleware::{
         auth::{session_cookie, session_token, Client, Session},
@@ -23,11 +27,64 @@ type SetCookie = AppendHeaders<[(HeaderName, String); 1]>;
 pub async fn signup(
     State(state): State<AppState>,
     Client(client): Client,
-    JsonBody(payload): JsonBody<Credentials>,
+    JsonBody(payload): JsonBody<SignupRequest>,
+) -> AppResult<(StatusCode, Json<CodeSentResponse>)> {
+    let mailer = state.mailer.as_deref();
+    let sent =
+        services::auth::start_signup(&state.db, &state.limits, mailer, &client, payload).await?;
+    Ok((StatusCode::ACCEPTED, Json(sent)))
+}
+
+pub async fn resend_signup_code(
+    State(state): State<AppState>,
+    Client(client): Client,
+    JsonBody(payload): JsonBody<ResendRequest>,
+) -> AppResult<(StatusCode, Json<CodeSentResponse>)> {
+    let sent = services::auth::resend_signup_code(
+        &state.db,
+        &state.limits,
+        state.mailer.as_deref(),
+        &client,
+        &payload.request_id,
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(sent)))
+}
+
+pub async fn finish_signup(
+    State(state): State<AppState>,
+    JsonBody(payload): JsonBody<CodeRequest>,
 ) -> AppResult<impl IntoResponse> {
     let (account, token) =
-        services::auth::signup(&state.db, &state.limits, &client, payload).await?;
+        services::auth::finish_signup(&state.db, state.mailer.clone(), payload).await?;
+    state.notices.notify_one();
     Ok((StatusCode::CREATED, logged_in(&token), Json(account)))
+}
+
+pub async fn send_password_code(
+    State(state): State<AppState>,
+    Client(client): Client,
+    JsonBody(payload): JsonBody<PasswordCodeRequest>,
+) -> AppResult<(StatusCode, Json<CodeSentResponse>)> {
+    let mailer = state.mailer.clone();
+    let sent = services::auth::send_password_code(
+        &state.db,
+        &state.limits,
+        mailer,
+        &client,
+        &payload.email,
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(sent)))
+}
+
+pub async fn reset_password(
+    State(state): State<AppState>,
+    JsonBody(payload): JsonBody<ResetPasswordRequest>,
+) -> AppResult<impl IntoResponse> {
+    let (account, token) =
+        services::auth::reset_password(&state.db, &state.limits, payload).await?;
+    Ok((logged_in(&token), Json(account)))
 }
 
 pub async fn login(

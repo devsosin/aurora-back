@@ -1,8 +1,12 @@
 pub mod article;
 pub mod auth;
 pub mod city;
+pub mod consent;
 pub mod fact;
+pub mod letter;
 pub mod limit;
+pub mod mail;
+pub mod mail_code;
 pub mod map;
 pub mod password;
 pub mod place;

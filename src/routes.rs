@@ -17,6 +17,22 @@ pub fn create_router(state: AppState) -> Router {
     // Accounts and their trips: only for our own pages, so without CORS
     let own = Router::new()
         .route("/v1/auth/signup", post(handlers::auth::signup))
+        .route(
+            "/v1/auth/signup/resend",
+            post(handlers::auth::resend_signup_code),
+        )
+        .route(
+            "/v1/auth/signup/verify",
+            post(handlers::auth::finish_signup),
+        )
+        .route(
+            "/v1/auth/password-code",
+            post(handlers::auth::send_password_code),
+        )
+        .route(
+            "/v1/auth/password-reset",
+            post(handlers::auth::reset_password),
+        )
         .route("/v1/auth/login", post(handlers::auth::login))
         .route("/v1/auth/logout", post(handlers::auth::logout))
         .route(
@@ -28,6 +44,8 @@ pub fn create_router(state: AppState) -> Router {
             get(handlers::auth::get_me).delete(handlers::auth::delete_me),
         )
         .route("/v1/me/password", post(handlers::auth::change_password))
+        .route("/v1/ad-consent", get(handlers::consent::get_text))
+        .route("/v1/me/ad-consent", put(handlers::consent::change))
         .layer(DefaultBodyLimit::max(MAX_ACCOUNT_BODY))
         .merge(
             Router::new()
@@ -39,6 +57,12 @@ pub fn create_router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(MAX_TRIP_BODY)),
         )
         .route_layer(from_fn_with_state(state.clone(), own_page_only));
+
+    // Opened from a mail, and sent by mail programs: without a login, an origin or JSON
+    let from_mail = Router::new().route(
+        "/v1/ad-consent/withdraw",
+        get(handlers::consent::withdraw_page).post(handlers::consent::withdraw),
+    );
 
     let public = Router::new()
         // Articles
@@ -88,6 +112,7 @@ pub fn create_router(state: AppState) -> Router {
 
     public
         .merge(own)
+        .merge(from_mail)
         // Only the path is logged, never the query.
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &Request| {

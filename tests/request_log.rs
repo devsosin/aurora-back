@@ -16,7 +16,7 @@ use serde_json::json;
 use sqlx::PgPool;
 use tracing_subscriber::EnvFilter;
 
-use common::{app, send, test_config, Browser};
+use common::{app, app_with_mail, post::Post, send, test_config, Browser};
 
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
@@ -83,12 +83,30 @@ async fn no_log_has_an_address_a_password_a_cookie_or_a_trip(db: PgPool) {
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    let mut browser = Browser::new(app(db.clone(), test_config()));
+    let inbox = Post::start().await;
+    let mut browser = Browser::new(app_with_mail(&db, inbox.mailer()));
     let mut cookies = Vec::new();
     let account = |password: &str| json!({ "email": "hidden@example.com", "password": password });
+    let sent = browser
+        .send(Method::POST, "/v1/auth/signup", account("hidden-pass"))
+        .await;
+    let code = inbox.last_code(1).await;
+    let body = json!({ "requestId": sent.body["requestId"], "code": code });
+    let reply = browser
+        .send(Method::POST, "/v1/auth/signup/verify", body)
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    cookies.extend(browser.cookie.clone());
+    cookies.push(sent.body["requestId"].as_str().unwrap().to_owned());
+    inbox.wait_for(2).await;
+    // Real servers quote the address in such an answer.
+    inbox.refuse(&["550 no"]);
     for (uri, password, status) in [
-        ("/v1/auth/signup", "hidden-pass", StatusCode::CREATED),
-        ("/v1/auth/signup", "hidden-pass", StatusCode::CONFLICT),
+        (
+            "/v1/auth/signup",
+            "hidden-pass",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
         ("/v1/auth/login", "hidden-wrong", StatusCode::UNAUTHORIZED),
         ("/v1/auth/login", "hidden-pass", StatusCode::OK),
     ] {
@@ -119,7 +137,12 @@ async fn no_log_has_an_address_a_password_a_cookie_or_a_trip(db: PgPool) {
     assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
 
     let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-    for shown in ["/v1/auth/login", "/v1/trips/a", "Internal error"] {
+    for shown in [
+        "answered 550",
+        "/v1/auth/login",
+        "/v1/trips/a",
+        "Internal error",
+    ] {
         assert!(text.contains(shown), "{shown} is missing\n{text}");
     }
     for hidden in cookies.iter().map(String::as_str).chain(["hidden"]) {

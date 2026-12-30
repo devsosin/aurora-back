@@ -13,16 +13,26 @@ use crate::{
 };
 
 const WINDOW: Duration = Duration::from_secs(15 * 60);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Wrong passwords for one account
 const ACCOUNT_ATTEMPTS: u32 = 10;
 /// Requests with a password from one IP. Phones of one carrier can share an IP.
 const CLIENT_ATTEMPTS: u32 = 30;
+/// Mails with a code to one mailbox in a day, separately for sign-ups and new passwords
+const MAILBOX_MAILS: u32 = 5;
+/// Mails with a code that one IP asks for in a day
+const CLIENT_MAILS: u32 = 20;
+/// Consents of one account in a day
+const CONSENTS: u32 = 5;
 /// Keys per limit. A full map of them takes about 600 KB.
 const MAX_KEYS: usize = 10_000;
 
 pub struct LoginLimits {
     accounts: Limit,
     clients: Limit,
+    mailboxes: Limit,
+    mail_clients: Limit,
+    consents: Limit,
     pub hashing: Hashing,
 }
 
@@ -41,13 +51,28 @@ impl LoginLimits {
     pub fn forget_account(&self, account: &str) {
         self.accounts.forget(account);
     }
+
+    /// Counts a mail that this IP asks for. `purpose` separates sign-ups and new passwords, so that
+    /// one cannot block the other.
+    pub fn mail(&self, client: &str, purpose: &str, email: &str) -> AppResult<()> {
+        self.mail_clients.count(client, Instant::now())?;
+        let mailbox = format!("{purpose} {}", mailbox(email));
+        self.mailboxes.count(&mailbox, Instant::now())
+    }
+
+    pub fn consent(&self, account: &str) -> AppResult<()> {
+        self.consents.count(account, Instant::now())
+    }
 }
 
 impl Default for LoginLimits {
     fn default() -> Self {
         LoginLimits {
-            accounts: Limit::new(ACCOUNT_ATTEMPTS, MAX_KEYS),
-            clients: Limit::new(CLIENT_ATTEMPTS, MAX_KEYS),
+            accounts: Limit::new(ACCOUNT_ATTEMPTS, WINDOW, MAX_KEYS),
+            clients: Limit::new(CLIENT_ATTEMPTS, WINDOW, MAX_KEYS),
+            mailboxes: Limit::new(MAILBOX_MAILS, DAY, MAX_KEYS),
+            mail_clients: Limit::new(CLIENT_MAILS, DAY, MAX_KEYS),
+            consents: Limit::new(CONSENTS, DAY, MAX_KEYS),
             hashing: Hashing::default(),
         }
     }
@@ -60,6 +85,7 @@ struct Attempts {
 
 struct Limit {
     max: u32,
+    window: Duration,
     max_keys: usize,
     hasher: RandomState,
     /// By the hash of the key, so that no address stays in memory and every entry is small
@@ -67,9 +93,10 @@ struct Limit {
 }
 
 impl Limit {
-    fn new(max: u32, max_keys: usize) -> Self {
+    fn new(max: u32, window: Duration, max_keys: usize) -> Self {
         Limit {
             max,
+            window,
             max_keys,
             hasher: RandomState::new(),
             attempts: Mutex::default(),
@@ -79,7 +106,7 @@ impl Limit {
     fn count(&self, key: &str, now: Instant) -> AppResult<()> {
         let key = self.hasher.hash_one(key);
         let mut all = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
-        let is_over = |a: &Attempts| now.duration_since(a.since) >= WINDOW;
+        let is_over = |a: &Attempts| now.duration_since(a.since) >= self.window;
 
         if all.len() >= self.max_keys && !all.contains_key(&key) {
             all.retain(|_, a| !is_over(a));
@@ -103,7 +130,7 @@ impl Limit {
             };
         }
         if attempts.count >= self.max {
-            let wait = WINDOW - now.duration_since(attempts.since);
+            let wait = self.window - now.duration_since(attempts.since);
             return Err(AppError::TooManyAttempts {
                 wait_secs: wait.as_secs() + 1,
             });
@@ -121,9 +148,26 @@ impl Limit {
     }
 }
 
+/// Many spellings can reach one mailbox: everything after a `+`, and the dots of Gmail.
+fn mailbox(email: &str) -> String {
+    let (name, domain) = email.rsplit_once('@').unwrap_or((email, ""));
+    let name = name.split('+').next().unwrap_or(name);
+    if matches!(domain, "gmail.com" | "googlemail.com") {
+        return format!("{}@gmail.com", name.replace('.', ""));
+    }
+    format!("{name}@{domain}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spellings_of_one_mailbox_count_together() {
+        assert_eq!(mailbox("a.b+1@googlemail.com"), "ab@gmail.com");
+        assert_eq!(mailbox("a.b+1@example.com"), "a.b@example.com");
+        assert_eq!(mailbox("no address"), "no address@");
+    }
 
     fn wait(result: AppResult<()>) -> Option<u64> {
         match result {
@@ -135,7 +179,7 @@ mod tests {
 
     #[test]
     fn blocks_one_key_until_its_window_ends() {
-        let limit = Limit::new(2, 10);
+        let limit = Limit::new(2, WINDOW, 10);
         let start = Instant::now();
         let later = start + Duration::from_secs(60);
         assert_eq!(wait(limit.count("a", start)), None);
@@ -147,7 +191,7 @@ mod tests {
 
     #[test]
     fn a_right_password_starts_again() {
-        let limit = Limit::new(1, 10);
+        let limit = Limit::new(1, WINDOW, 10);
         let now = Instant::now();
         assert_eq!(wait(limit.count("a", now)), None);
         limit.forget("a");
@@ -157,7 +201,7 @@ mod tests {
 
     #[test]
     fn stays_small_and_keeps_blocked_keys() {
-        let limit = Limit::new(2, 100);
+        let limit = Limit::new(2, WINDOW, 100);
         let now = Instant::now();
         for _ in 0..2 {
             limit.count("blocked", now).unwrap();

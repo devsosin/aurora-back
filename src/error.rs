@@ -33,6 +33,9 @@ pub enum AppError {
         message: &'static str,
     },
 
+    #[error("wrong code")]
+    WrongCode { tries_left: i16 },
+
     #[error("too many attempts")]
     TooManyAttempts { wait_secs: u64 },
 
@@ -64,6 +67,7 @@ impl IntoResponse for AppError {
                 message,
             } => (*status, *code, message.to_string()),
             AppError::TooManyAttempts { wait_secs } => return too_many_attempts(*wait_secs),
+            AppError::WrongCode { tries_left } => return wrong_code(*tries_left),
             AppError::Internal(e) => {
                 tracing::error!("Internal error: {:?}", e);
                 (
@@ -85,12 +89,32 @@ impl IntoResponse for AppError {
     }
 }
 
+fn wrong_code(tries_left: i16) -> Response {
+    let message = if tries_left > 0 {
+        format!("코드가 맞지 않아요. {tries_left}번 더 입력할 수 있어요.")
+    } else {
+        "코드가 맞지 않아요. 새 코드를 받아 주세요.".to_owned()
+    };
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({
+            "message": message,
+            "error_code": "WRONG_CODE",
+            "triesLeft": tries_left
+        })),
+    )
+        .into_response()
+}
+
 fn too_many_attempts(wait_secs: u64) -> Response {
-    let minutes = wait_secs.div_ceil(60);
+    let wait = match wait_secs.div_ceil(60) {
+        minutes @ ..=120 => format!("{minutes}분"),
+        minutes => format!("{}시간", minutes.div_ceil(60)),
+    };
     let mut response = (
         StatusCode::TOO_MANY_REQUESTS,
         Json(json!({
-            "message": format!("여러 번 시도해서 잠시 막혔어요. {minutes}분 뒤에 다시 시도해 주세요."),
+            "message": format!("여러 번 시도해서 잠시 막혔어요. {wait} 뒤에 다시 시도해 주세요."),
             "error_code": "TOO_MANY_ATTEMPTS",
             "retryAfter": wait_secs
         })),

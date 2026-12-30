@@ -2,10 +2,7 @@
 
 mod common;
 
-use std::{
-    process::{Command, Output},
-    time::Duration,
-};
+use std::time::Duration;
 
 use axum::{
     body::Body,
@@ -14,7 +11,7 @@ use axum::{
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
-use common::{app, test_config, Browser, Reply, ORIGIN};
+use common::{app, app_with_mail, post::Post, test_config, Browser, Reply, ORIGIN};
 
 const EMAIL: &str = "user@example.com";
 const PASSWORD: &str = "correct horse";
@@ -27,9 +24,19 @@ async fn post(browser: &mut Browser, uri: &str, body: Value) -> Reply {
     browser.send(Method::POST, uri, body).await
 }
 
-async fn sign_up(browser: &mut Browser, email: &str) -> Reply {
+/// A new account through the code of the mail
+async fn sign_up(browser: &mut Browser, inbox: &Post, email: &str) -> Reply {
+    let mails = inbox.received().len();
     let body = json!({ "email": email, "password": PASSWORD });
-    post(browser, "/v1/auth/signup", body).await
+    let sent = post(browser, "/v1/auth/signup", body).await;
+    assert_eq!(sent.status, StatusCode::ACCEPTED, "{}", sent.body);
+    let code = inbox.last_code(mails + 1).await;
+    let body = json!({ "requestId": sent.body["requestId"], "code": code });
+    let reply = post(browser, "/v1/auth/signup/verify", body).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    // The welcome, so that it is not taken for a later mail
+    inbox.wait_for(mails + 2).await;
+    reply
 }
 
 async fn log_in(browser: &mut Browser, email: &str, password: &str) -> Reply {
@@ -66,35 +73,17 @@ async fn old_account(db: &PgPool, email: &str, provider: &str, password: Option<
     .unwrap();
 }
 
-async fn run_command(db: &PgPool, args: &[&str]) -> Output {
-    let server = std::env::var("DATABASE_URL").unwrap();
-    let name: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(db)
-        .await
-        .unwrap();
-    let url = format!("{}/{name}", server.rsplit_once('/').unwrap().0);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_backend"));
-    let settings = [
-        ("DATABASE_URL", url.as_str()),
-        // Removed ones that the server may still have
-        ("JWT_SECRET", ""),
-        ("LOGIN_PROVIDERS", "other"),
-    ];
-    Command::envs(&mut command, settings);
-    // Away from the repository, so that no local settings file is read.
-    command.current_dir(std::env::temp_dir()).args(args);
-    command.output().unwrap()
-}
-
 #[sqlx::test(migrations = "./migrations")]
 async fn sign_up_log_out_and_log_in(db: PgPool) {
-    let mut browser = browser(&db);
-    let signed_up = sign_up(&mut browser, "  User@Example.com ").await;
-    assert_eq!(signed_up.status, StatusCode::CREATED, "{}", signed_up.body);
+    let inbox = Post::start().await;
+    let mut browser = Browser::new(app_with_mail(&db, inbox.mailer()));
+    let signed_up = sign_up(&mut browser, &inbox, "  User@Example.com ").await;
     let account = signed_up.body.clone();
     assert_eq!(account["email"], EMAIL);
     assert!(account["accountId"].is_i64());
-    assert_eq!(account.as_object().unwrap().len(), 2);
+    assert_eq!(account["emailVerified"], true);
+    assert_eq!(account["adConsent"], false);
+    assert_eq!(account["adConsentChangedAt"], Value::Null);
 
     let cookie = signed_up.headers[header::SET_COOKIE].to_str().unwrap();
     let (pair, attributes) = cookie.split_once("; ").unwrap();
@@ -137,7 +126,8 @@ async fn sign_up_log_out_and_log_in(db: PgPool) {
 
 #[sqlx::test(migrations = "./migrations")]
 async fn sign_up_refuses_what_cannot_work(db: PgPool) {
-    let mut browser = browser(&db);
+    let inbox = Post::start().await;
+    let mut browser = Browser::new(app_with_mail(&db, inbox.mailer()));
     for (email, password, code) in [
         ("user", PASSWORD, "INVALID_EMAIL"),
         (EMAIL, "1234567", "PASSWORD_TOO_SHORT"),
@@ -155,24 +145,8 @@ async fn sign_up_refuses_what_cannot_work(db: PgPool) {
     let reply = post(&mut browser, "/v1/auth/signup", body).await;
     assert_refused(&reply, StatusCode::PAYLOAD_TOO_LARGE, "TOO_LARGE");
     assert_eq!(count(&db, "tb_user").await, 0);
-}
-
-#[sqlx::test(migrations = "./migrations")]
-async fn an_address_has_one_account(db: PgPool) {
-    old_account(&db, "Old@Example.com", "local", Some(PASSWORD)).await;
-    old_account(&db, "social@example.com", "google", None).await;
-    let mut first = browser(&db);
-    let mut second = first.clone();
-    let (a, b) = tokio::join!(sign_up(&mut first, EMAIL), sign_up(&mut second, EMAIL));
-    let mut statuses = [a.status, b.status];
-    statuses.sort();
-    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT]);
-
-    for taken in ["USER@example.com", "old@example.com", "social@example.com"] {
-        let reply = sign_up(&mut first, taken).await;
-        assert_refused(&reply, StatusCode::CONFLICT, "EMAIL_TAKEN");
-    }
-    assert_eq!(count(&db, "tb_user").await, 3);
+    assert_eq!(count(&db, "tb_mail_code").await, 0);
+    assert_eq!(inbox.connections(), 0);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -204,6 +178,11 @@ async fn only_our_own_pages_change_something(db: PgPool) {
     let json_type = Some("application/json");
     for (method, uri) in [
         (Method::POST, "/v1/auth/signup"),
+        (Method::POST, "/v1/auth/signup/resend"),
+        (Method::POST, "/v1/auth/signup/verify"),
+        (Method::POST, "/v1/auth/password-code"),
+        (Method::POST, "/v1/auth/password-reset"),
+        (Method::PUT, "/v1/me/ad-consent"),
         (Method::POST, "/v1/auth/login"),
         (Method::POST, "/v1/auth/logout"),
         (Method::POST, "/v1/auth/logout-all"),
@@ -289,30 +268,29 @@ async fn wrong_passwords_block_the_address_for_a_while(db: PgPool) {
 
 #[sqlx::test(migrations = "./migrations")]
 async fn one_ip_is_blocked_after_many_attempts(db: PgPool) {
-    old_account(&db, EMAIL, "google", None).await;
     let mut browser = Browser::logged_in(app(db.clone(), test_config()), &db, "b@b.co").await;
-    // A taken address costs no hash, so this is quick.
-    for _ in 0..30 {
-        let reply = sign_up(&mut browser, EMAIL).await;
-        assert_refused(&reply, StatusCode::CONFLICT, "EMAIL_TAKEN");
+    let attempts = (0..30).map(|i| {
+        let mut browser = browser.clone();
+        tokio::spawn(async move { log_in(&mut browser, &format!("{i}@example.com"), "x").await })
+    });
+    for reply in attempts.collect::<Vec<_>>() {
+        // Those that wait too long for a hash are counted too.
+        assert_ne!(reply.await.unwrap().status, StatusCode::TOO_MANY_REQUESTS);
     }
-    for reply in [
-        sign_up(&mut browser, "new@example.com").await,
-        log_in(&mut browser, "new@example.com", PASSWORD).await,
-    ] {
-        assert_refused(&reply, StatusCode::TOO_MANY_REQUESTS, "TOO_MANY_ATTEMPTS");
-    }
+    let reply = log_in(&mut browser, "new@example.com", PASSWORD).await;
+    assert_refused(&reply, StatusCode::TOO_MANY_REQUESTS, "TOO_MANY_ATTEMPTS");
     // Requests without a password are never blocked.
     assert_eq!(browser.get("/v1/me").await.status, StatusCode::OK);
     browser.ip = "198.51.100.1".to_owned();
-    let reply = sign_up(&mut browser, "new@example.com").await;
-    assert_eq!(reply.status, StatusCode::CREATED);
+    let reply = log_in(&mut browser, "new@example.com", PASSWORD).await;
+    assert_refused(&reply, StatusCode::UNAUTHORIZED, "WRONG_LOGIN");
 }
 
 #[sqlx::test(migrations = "./migrations")]
 async fn a_new_password_ends_the_other_sessions(db: PgPool) {
+    old_account(&db, EMAIL, "local", Some(PASSWORD)).await;
     let mut here = browser(&db);
-    sign_up(&mut here, EMAIL).await;
+    log_in(&mut here, EMAIL, PASSWORD).await;
     let mut there = browser(&db);
     log_in(&mut there, EMAIL, PASSWORD).await;
     let mut stranger = Browser::logged_in(app(db.clone(), test_config()), &db, "b@b.co").await;
@@ -378,14 +356,22 @@ async fn a_login_during_a_password_change_gets_no_session(db: PgPool) {
 
 #[sqlx::test(migrations = "./migrations")]
 async fn deleting_an_account_removes_everything_of_the_person(db: PgPool) {
-    let mut browser = browser(&db);
-    sign_up(&mut browser, EMAIL).await;
+    let inbox = Post::start().await;
+    let mut browser = Browser::new(app_with_mail(&db, inbox.mailer()));
+    sign_up(&mut browser, &inbox, EMAIL).await;
     let mut stranger = Browser::logged_in(browser.app.clone(), &db, "b@b.co").await;
     sqlx::raw_sql(
         "INSERT INTO tb_bookmark_folder (user_id, name) SELECT id, 'x' FROM tb_user;
          INSERT INTO tb_bookmark (user_id, folder_id, bookmark_type)
          SELECT user_id, id, 'PLACE' FROM tb_bookmark_folder;
-         INSERT INTO tb_user_trip (user_id, id, rev, doc) SELECT id, 't', 1, '{}' FROM tb_user",
+         INSERT INTO tb_user_trip (user_id, id, rev, doc) SELECT id, 't', 1, '{}' FROM tb_user;
+         INSERT INTO tb_ad_consent (user_id, agreed, wording, source)
+         SELECT id, TRUE, 'x', 'signup' FROM tb_user;
+         INSERT INTO tb_mail_code (id_hash, email, user_id)
+         SELECT sha256(email::bytea), email, id FROM tb_user;
+         -- A sign-up with the address of the account, which belongs to no account
+         INSERT INTO tb_mail_code (id_hash, email, password_hash)
+         VALUES ('x', 'user@example.com', 'x')",
     )
     .execute(&db)
     .await
@@ -409,15 +395,14 @@ async fn deleting_an_account_removes_everything_of_the_person(db: PgPool) {
     .fetch_all(&db)
     .await
     .unwrap();
-    assert_eq!(tables.len(), 4, "{tables:?}");
+    assert_eq!(tables.len(), 6, "{tables:?}");
     for table in tables.iter().map(String::as_str).chain(["tb_user"]) {
         // Only what the other person has
         assert_eq!(count(&db, table).await, 1, "{table}");
     }
     assert_eq!(stranger.get("/v1/me").await.status, StatusCode::OK);
     // The address is free again.
-    let reply = sign_up(&mut browser, EMAIL).await;
-    assert_eq!(reply.status, StatusCode::CREATED);
+    sign_up(&mut browser, &inbox, EMAIL).await;
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -449,39 +434,7 @@ async fn sessions_end_by_themselves(db: PgPool) {
         }
     }
     // The next login clears it away.
-    sign_up(&mut browser, "b@b.co").await;
+    old_account(&db, "b@b.co", "local", Some(PASSWORD)).await;
     log_in(&mut browser, "b@b.co", PASSWORD).await;
-    assert_eq!(count(&db, "tb_user_session").await, 2);
-}
-
-#[sqlx::test(migrations = "./migrations")]
-async fn the_operator_sets_a_temporary_password(db: PgPool) {
-    old_account(&db, "Old@Example.com", "local", Some(PASSWORD)).await;
-    old_account(&db, "social@example.com", "google", None).await;
-    let mut browser = browser(&db);
-    log_in(&mut browser, "old@example.com", PASSWORD).await;
-
-    let output = run_command(&db, &["reset-password", " old@example.com"]).await;
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let temporary = stdout.strip_suffix('\n').unwrap();
-    assert_eq!(temporary.len(), 16, "{stdout}");
-    assert!(temporary.chars().all(|c| c.is_ascii_alphanumeric()));
-
-    assert_eq!(browser.get("/v1/me").await.status, StatusCode::UNAUTHORIZED);
-    let reply = log_in(&mut browser, "old@example.com", PASSWORD).await;
-    assert_refused(&reply, StatusCode::UNAUTHORIZED, "WRONG_LOGIN");
-    let reply = log_in(&mut browser, "old@example.com", temporary).await;
-    assert_eq!(reply.status, StatusCode::OK);
-
-    for args in [
-        &["reset-password", "nobody@example.com"][..],
-        &["reset-password", "social@example.com"],
-        &["reset-password"],
-        &["other"],
-    ] {
-        let output = run_command(&db, args).await;
-        assert!(!output.status.success(), "{args:?}");
-        assert!(output.stdout.is_empty(), "{args:?}");
-    }
+    assert_eq!(count(&db, "tb_user_session").await, 1);
 }

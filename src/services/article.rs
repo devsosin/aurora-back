@@ -77,7 +77,6 @@ struct RouteRow {
 pub async fn search_articles(
     db: &PgPool,
     req: SearchArticlesRequest,
-    user_id: Option<i64>,
 ) -> AppResult<SearchArticlesResponse> {
     let page = req.page.unwrap_or(0).max(0);
     let page_size = req
@@ -236,31 +235,11 @@ pub async fn search_articles(
         });
     }
 
-    // ── Batch fetch bookmarks for current user ────────────────────────────────
-    let bookmarked_ids: std::collections::HashSet<i64> = if let Some(uid) = user_id {
-        let article_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-        sqlx::query_scalar(
-            r#"
-            SELECT article_id FROM tb_bookmark
-            WHERE user_id = $1 AND article_id = ANY($2) AND bookmark_type = 'ARTICLE'
-            "#,
-        )
-        .bind(uid)
-        .bind(&article_ids)
-        .fetch_all(db)
-        .await
-        .context("북마크 조회 중 오류가 발생했습니다.")?
-        .into_iter()
-        .collect()
-    } else {
-        std::collections::HashSet::new()
-    };
-
     // ── Assemble response ─────────────────────────────────────────────────────
     let articles: Vec<ArticleListItem> = rows
         .into_iter()
         .map(|r| ArticleListItem {
-            is_bookmarked: bookmarked_ids.contains(&r.id),
+            is_bookmarked: false,
             id: r.id,
             thumbnail: r.thumbnail,
             title: r.title,

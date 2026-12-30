@@ -1,21 +1,70 @@
 use axum::{
-    routing::{get, post},
+    extract::{DefaultBodyLimit, Request},
+    middleware::from_fn_with_state,
+    routing::{get, post, put},
     Router,
 };
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
-use crate::{handlers, AppState};
+use crate::{handlers, middleware::auth::own_page_only, AppState};
+
+/// An address and two passwords fit many times.
+const MAX_ACCOUNT_BODY: usize = 4 * 1024;
+/// More than the limit of a trip, because the text of the request can be written less compactly.
+const MAX_TRIP_BODY: usize = 256 * 1024;
 
 pub fn create_router(state: AppState) -> Router {
-    Router::new()
-        // Auth
+    // Accounts and their trips: only for our own pages, so without CORS
+    let own = Router::new()
         .route("/v1/auth/signup", post(handlers::auth::signup))
-        .route("/v1/auth/login", post(handlers::auth::login))
-        .route("/v1/auth/oauth/:provider", get(handlers::auth::oauth_url))
         .route(
-            "/v1/auth/oauth/:provider/callback",
-            get(handlers::auth::oauth_callback),
+            "/v1/auth/signup/resend",
+            post(handlers::auth::resend_signup_code),
         )
+        .route(
+            "/v1/auth/signup/verify",
+            post(handlers::auth::finish_signup),
+        )
+        .route(
+            "/v1/auth/password-code",
+            post(handlers::auth::send_password_code),
+        )
+        .route(
+            "/v1/auth/password-reset",
+            post(handlers::auth::reset_password),
+        )
+        .route("/v1/auth/login", post(handlers::auth::login))
+        .route("/v1/auth/logout", post(handlers::auth::logout))
+        .route(
+            "/v1/auth/logout-all",
+            post(handlers::auth::logout_everywhere),
+        )
+        .route(
+            "/v1/me",
+            get(handlers::auth::get_me).delete(handlers::auth::delete_me),
+        )
+        .route("/v1/me/password", post(handlers::auth::change_password))
+        .route("/v1/ad-consent", get(handlers::consent::get_text))
+        .route("/v1/me/ad-consent", put(handlers::consent::change))
+        .layer(DefaultBodyLimit::max(MAX_ACCOUNT_BODY))
+        .merge(
+            Router::new()
+                .route("/v1/trips", get(handlers::trip::list_trips))
+                .route(
+                    "/v1/trips/:id",
+                    put(handlers::trip::save_trip).delete(handlers::trip::delete_trip),
+                )
+                .layer(DefaultBodyLimit::max(MAX_TRIP_BODY)),
+        )
+        .route_layer(from_fn_with_state(state.clone(), own_page_only));
+
+    // Opened from a mail, and sent by mail programs: without a login, an origin or JSON
+    let from_mail = Router::new().route(
+        "/v1/ad-consent/withdraw",
+        get(handlers::consent::withdraw_page).post(handlers::consent::withdraw),
+    );
+
+    let public = Router::new()
         // Articles
         .route(
             "/v1/articles/search",
@@ -59,25 +108,23 @@ pub fn create_router(state: AppState) -> Router {
             post(handlers::report::create_report),
         )
         .route("/v1/reports", get(handlers::report::list_reports))
-        // Bookmarks (JWT required — enforced via AuthUser extractor in handlers)
-        .route(
-            "/v1/bookmarks/folders",
-            get(handlers::bookmark::get_folders).post(handlers::bookmark::create_folder),
+        .layer(CorsLayer::permissive());
+
+    public
+        .merge(own)
+        .merge(from_mail)
+        // Only the path is logged, never the query.
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &Request| {
+                // The target of the default span, so that the same log filters show it.
+                tracing::debug_span!(
+                    target: "tower_http::trace::make_span",
+                    "request",
+                    method = %request.method(),
+                    path = request.uri().path(),
+                    version = ?request.version(),
+                )
+            }),
         )
-        .route(
-            "/v1/bookmarks/folders/:id",
-            axum::routing::put(handlers::bookmark::update_folder)
-                .delete(handlers::bookmark::delete_folder),
-        )
-        .route(
-            "/v1/bookmarks",
-            get(handlers::bookmark::list_bookmarks).post(handlers::bookmark::create_bookmark),
-        )
-        .route(
-            "/v1/bookmarks/:id",
-            axum::routing::delete(handlers::bookmark::delete_bookmark),
-        )
-        .layer(TraceLayer::new_for_http())
-        .layer(CorsLayer::permissive())
         .with_state(state)
 }

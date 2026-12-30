@@ -91,13 +91,13 @@ async fn seed(db: &PgPool) {
 }
 
 async fn get(db: &PgPool, uri: &str) -> Value {
-    let (status, body) = get_json(app(db.clone(), test_config()), &encode(uri), None).await;
+    let (status, body) = get_json(app(db.clone(), test_config()), &encode(uri)).await;
     assert_eq!(status, StatusCode::OK, "{uri}: {body}");
     body
 }
 
 async fn status(db: &PgPool, uri: &str) -> StatusCode {
-    let (status, body) = get_json(app(db.clone(), test_config()), &encode(uri), None).await;
+    let (status, body) = get_json(app(db.clone(), test_config()), &encode(uri)).await;
     if status != StatusCode::OK {
         assert!(body["message"].is_string() && body["error_code"].is_string());
     }

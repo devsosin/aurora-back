@@ -1,5 +1,5 @@
 use axum::{
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -25,24 +25,26 @@ pub enum AppError {
     #[error("{0}")]
     Validation(String),
 
+    /// An answer that the frontend tells apart by its code
+    #[error("{message}")]
+    Refused {
+        status: StatusCode,
+        code: &'static str,
+        message: &'static str,
+    },
+
+    #[error("wrong code")]
+    WrongCode { tries_left: i16 },
+
+    #[error("too many attempts")]
+    TooManyAttempts { wait_secs: u64 },
+
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
 
 impl From<sqlx::Error> for AppError {
     fn from(e: sqlx::Error) -> Self {
-        AppError::Internal(e.into())
-    }
-}
-
-impl From<bcrypt::BcryptError> for AppError {
-    fn from(e: bcrypt::BcryptError) -> Self {
-        AppError::Internal(e.into())
-    }
-}
-
-impl From<jsonwebtoken::errors::Error> for AppError {
-    fn from(e: jsonwebtoken::errors::Error) -> Self {
         AppError::Internal(e.into())
     }
 }
@@ -59,6 +61,13 @@ impl IntoResponse for AppError {
                 "VALIDATION_ERROR",
                 msg.clone(),
             ),
+            AppError::Refused {
+                status,
+                code,
+                message,
+            } => (*status, *code, message.to_string()),
+            AppError::TooManyAttempts { wait_secs } => return too_many_attempts(*wait_secs),
+            AppError::WrongCode { tries_left } => return wrong_code(*tries_left),
             AppError::Internal(e) => {
                 tracing::error!("Internal error: {:?}", e);
                 (
@@ -78,4 +87,41 @@ impl IntoResponse for AppError {
         )
             .into_response()
     }
+}
+
+fn wrong_code(tries_left: i16) -> Response {
+    let message = if tries_left > 0 {
+        format!("코드가 맞지 않아요. {tries_left}번 더 입력할 수 있어요.")
+    } else {
+        "코드가 맞지 않아요. 새 코드를 받아 주세요.".to_owned()
+    };
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({
+            "message": message,
+            "error_code": "WRONG_CODE",
+            "triesLeft": tries_left
+        })),
+    )
+        .into_response()
+}
+
+fn too_many_attempts(wait_secs: u64) -> Response {
+    let wait = match wait_secs.div_ceil(60) {
+        minutes @ ..=120 => format!("{minutes}분"),
+        minutes => format!("{}시간", minutes.div_ceil(60)),
+    };
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({
+            "message": format!("여러 번 시도해서 잠시 막혔어요. {wait} 뒤에 다시 시도해 주세요."),
+            "error_code": "TOO_MANY_ATTEMPTS",
+            "retryAfter": wait_secs
+        })),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(wait_secs));
+    response
 }

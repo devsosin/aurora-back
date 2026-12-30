@@ -71,7 +71,7 @@ async fn get(db: &PgPool, uri: &str) -> Value {
             _ => char::from(byte).to_string(),
         })
         .collect();
-    let (status, body) = get_json(app(db.clone(), test_config()), &uri, None).await;
+    let (status, body) = get_json(app(db.clone(), test_config()), &uri).await;
     assert_eq!(status, StatusCode::OK, "{uri}: {body}");
     body
 }

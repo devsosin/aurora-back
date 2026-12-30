@@ -68,6 +68,7 @@ pub struct ArticleListItem {
     pub summary: String,
     pub quality: f32,
     pub keywords: Vec<String>,
+    /// Always false: there is no bookmark API
     pub is_bookmarked: bool,
 }
 

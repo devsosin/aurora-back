@@ -106,8 +106,7 @@ quick() {
                 [ ! -f "tests/$file" ] || add "${file%.rs}"
                 ;;
             tests/*) all=1 ;;
-            src/services/oauth.rs) src=1; add oauth_account oauth_redirect ;;
-            src/*/article.rs | src/*/bookmark.rs) src=1; add unlinked_places ;;
+            src/*/article.rs) src=1; add unlinked_places ;;
             src/*/place.rs) src=1; add api unlinked_places ;;
             src/*) all=1 ;;
             *) continue ;;
@@ -131,7 +130,7 @@ quick() {
         # A test file that the list above does not know yet runs with every source change.
         for file in tests/*.rs; do
             file=$(basename "$file" .rs)
-            case $file in api | oauth_account | oauth_redirect | unlinked_places) ;; *) add "$file" ;; esac
+            case $file in api | unlinked_places) ;; *) add "$file" ;; esac
         done
     fi
     for file in $targets; do args+=" --test $file"; done

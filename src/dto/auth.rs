@@ -1,50 +1,78 @@
-use serde::{Deserialize, Serialize};
-use validator::Validate;
+//! No `Debug` on what holds a password, so that it cannot end up in a log.
 
-#[derive(Debug, Deserialize)]
-pub struct OAuthCallbackQuery {
-    pub code: String,
-    pub state: Option<String>,
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize)]
+pub struct Credentials {
+    pub email: String,
+    pub password: String,
 }
 
-#[derive(Debug, Deserialize, Validate)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignupRequest {
-    #[validate(email(message = "유효한 이메일 주소를 입력해주세요."))]
     pub email: String,
-
-    #[validate(length(min = 2, max = 50, message = "닉네임은 2~50자여야 합니다."))]
-    pub nickname: String,
-
-    #[validate(length(min = 8, message = "비밀번호는 8자 이상이어야 합니다."))]
     pub password: String,
-
-    pub password_confirm: String,
+    /// Of the text that the person agreed to; missing without a consent
+    pub ad_consent_version: Option<i32>,
 }
 
-#[derive(Debug, Deserialize, Validate)]
-pub struct LoginRequest {
-    #[validate(email(message = "유효한 이메일 주소를 입력해주세요."))]
-    pub email: String,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResendRequest {
+    pub request_id: String,
+}
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeRequest {
+    pub request_id: String,
+    pub code: String,
+}
+
+#[derive(Deserialize)]
+pub struct PasswordCodeRequest {
+    pub email: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetPasswordRequest {
+    pub request_id: String,
+    pub code: String,
+    pub new_password: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeSentResponse {
+    /// Needed together with the code
+    pub request_id: String,
+    /// Seconds
+    pub expires_in: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangePasswordRequest {
     pub password: String,
-
-    pub provider: Option<String>,
+    pub new_password: String,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AuthResponse {
-    pub access_token: String,
-    pub token_type: String,
-    pub user: UserProfile,
+#[derive(Deserialize)]
+pub struct DeleteAccountRequest {
+    pub password: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
-pub struct UserProfile {
-    pub id: i64,
+pub struct AccountResponse {
+    pub account_id: i64,
     pub email: String,
-    pub nickname: String,
-    pub profile_image_url: Option<String>,
+    /// False only for accounts from before that have not used a code yet
+    pub email_verified: bool,
+    pub ad_consent: bool,
+    /// When it was given or withdrawn; `null` if there never was one
+    pub ad_consent_changed_at: Option<DateTime<Utc>>,
 }

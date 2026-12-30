@@ -1,163 +1,163 @@
 use axum::{
-    extract::{Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{AppendHeaders, IntoResponse, Redirect},
+    extract::State,
+    http::{header, HeaderMap, HeaderName, StatusCode},
+    response::{AppendHeaders, IntoResponse},
     Json,
 };
-use serde::Deserialize;
-use validator::Validate;
 
 use crate::{
-    config::AppConfig,
-    dto::auth::{AuthResponse, LoginRequest, OAuthCallbackQuery, SignupRequest},
-    error::{AppError, AppResult},
-    services, AppState,
+    dto::auth::{
+        AccountResponse, ChangePasswordRequest, CodeRequest, CodeSentResponse, Credentials,
+        DeleteAccountRequest, PasswordCodeRequest, ResendRequest, ResetPasswordRequest,
+        SignupRequest,
+    },
+    error::AppResult,
+    middleware::{
+        auth::{session_cookie, session_token, Client, Session},
+        json::JsonBody,
+    },
+    services::{self, auth::MAX_SESSION_DAYS},
+    AppState,
 };
 
-const STATE_COOKIE_MAX_AGE_SECS: u32 = 600;
+const COOKIE_MAX_AGE_SECS: u32 = MAX_SESSION_DAYS as u32 * 24 * 60 * 60;
 
-#[derive(Deserialize)]
-pub struct OAuthUrlQuery {
-    pub redirect_uri: String,
-}
+type SetCookie = AppendHeaders<[(HeaderName, String); 1]>;
 
 pub async fn signup(
     State(state): State<AppState>,
-    Json(payload): Json<SignupRequest>,
-) -> AppResult<(StatusCode, Json<AuthResponse>)> {
-    payload
-        .validate()
-        .map_err(|e| AppError::Validation(e.to_string()))?;
+    Client(client): Client,
+    JsonBody(payload): JsonBody<SignupRequest>,
+) -> AppResult<(StatusCode, Json<CodeSentResponse>)> {
+    let mailer = state.mailer.as_deref();
+    let sent =
+        services::auth::start_signup(&state.db, &state.limits, mailer, &client, payload).await?;
+    Ok((StatusCode::ACCEPTED, Json(sent)))
+}
 
-    if payload.password != payload.password_confirm {
-        return Err(AppError::Validation(
-            "비밀번호가 일치하지 않습니다.".to_string(),
-        ));
-    }
+pub async fn resend_signup_code(
+    State(state): State<AppState>,
+    Client(client): Client,
+    JsonBody(payload): JsonBody<ResendRequest>,
+) -> AppResult<(StatusCode, Json<CodeSentResponse>)> {
+    let sent = services::auth::resend_signup_code(
+        &state.db,
+        &state.limits,
+        state.mailer.as_deref(),
+        &client,
+        &payload.request_id,
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(sent)))
+}
 
-    let response = services::auth::signup(&state.db, &state.config, payload).await?;
-    Ok((StatusCode::CREATED, Json(response)))
+pub async fn finish_signup(
+    State(state): State<AppState>,
+    JsonBody(payload): JsonBody<CodeRequest>,
+) -> AppResult<impl IntoResponse> {
+    let (account, token) =
+        services::auth::finish_signup(&state.db, state.mailer.clone(), payload).await?;
+    state.notices.notify_one();
+    Ok((StatusCode::CREATED, logged_in(&token), Json(account)))
+}
+
+pub async fn send_password_code(
+    State(state): State<AppState>,
+    Client(client): Client,
+    JsonBody(payload): JsonBody<PasswordCodeRequest>,
+) -> AppResult<(StatusCode, Json<CodeSentResponse>)> {
+    let mailer = state.mailer.clone();
+    let sent = services::auth::send_password_code(
+        &state.db,
+        &state.limits,
+        mailer,
+        &client,
+        &payload.email,
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(sent)))
+}
+
+pub async fn reset_password(
+    State(state): State<AppState>,
+    JsonBody(payload): JsonBody<ResetPasswordRequest>,
+) -> AppResult<impl IntoResponse> {
+    let (account, token) =
+        services::auth::reset_password(&state.db, &state.limits, payload).await?;
+    Ok((logged_in(&token), Json(account)))
 }
 
 pub async fn login(
     State(state): State<AppState>,
-    Json(payload): Json<LoginRequest>,
-) -> AppResult<Json<AuthResponse>> {
-    payload
-        .validate()
-        .map_err(|e| AppError::Validation(e.to_string()))?;
-
-    let response = services::auth::login(&state.db, &state.config, payload).await?;
-    Ok(Json(response))
-}
-
-/// Redirects the browser to the provider's OAuth authorization page.
-/// `state` carries a random value, also set as a cookie, and the frontend callback URL.
-pub async fn oauth_url(
-    State(state): State<AppState>,
-    Path(provider): Path<String>,
-    Query(params): Query<OAuthUrlQuery>,
+    Client(client): Client,
+    JsonBody(payload): JsonBody<Credentials>,
 ) -> AppResult<impl IntoResponse> {
-    let redirect_uri = state
-        .config
-        .allowed_redirect(&params.redirect_uri)
-        .ok_or_else(|| AppError::BadRequest("허용되지 않은 redirect_uri 입니다.".to_string()))?;
-
-    let nonce = format!("{:032x}", rand::random::<u128>());
-    let auth_url = services::oauth::get_auth_url(
-        &provider,
-        &format!("{nonce}.{redirect_uri}"),
-        &state.config,
-    )?;
-    let cookie = state_cookie(&state.config, &nonce, STATE_COOKIE_MAX_AGE_SECS);
-
-    Ok((
-        AppendHeaders([(header::SET_COOKIE, cookie)]),
-        Redirect::temporary(&auth_url),
-    ))
+    let (account, token) =
+        services::auth::login(&state.db, &state.limits, &client, payload).await?;
+    Ok((logged_in(&token), Json(account)))
 }
 
-/// Provider redirects here with ?code=&state=.
-/// Exchanges the code for a JWT and redirects to the frontend with
-/// ?access_token=JWT&user=URL_ENCODED_JSON.
-pub async fn oauth_callback(
+/// Also without a session, so that the cookie always goes.
+pub async fn logout(
     State(state): State<AppState>,
-    Path(provider): Path<String>,
-    Query(params): Query<OAuthCallbackQuery>,
     headers: HeaderMap,
-) -> impl IntoResponse {
-    // `state` comes back from outside, so both of its parts are checked again.
-    let (nonce, requested_uri) = params
-        .state
-        .as_deref()
-        .and_then(|s| s.split_once('.'))
-        .unzip();
-    let frontend_uri = requested_uri
-        .and_then(|uri| state.config.allowed_redirect(uri))
-        .unwrap_or(&state.config.frontend_redirect_url);
-
-    let result = if nonce.is_some_and(|n| has_state_cookie(&state.config, &headers, n)) {
-        services::oauth::handle_callback(&provider, &params.code, &state.config, &state.db).await
-    } else {
-        Err(AppError::Unauthorized(
-            "로그인 요청을 확인할 수 없습니다. 다시 시도해주세요.".to_string(),
-        ))
-    };
-
-    let location = match result {
-        Ok(auth) => {
-            let user_json = serde_json::to_string(&auth.user).unwrap_or_default();
-            format!(
-                "{}?access_token={}&user={}",
-                frontend_uri,
-                auth.access_token,
-                urlencoding::encode(&user_json),
-            )
-        }
-        Err(e) => {
-            tracing::error!("OAuth callback error: {:?}", e);
-            format!(
-                "{}?error={}",
-                frontend_uri,
-                urlencoding::encode(&e.to_string()),
-            )
-        }
-    };
-
-    (
-        AppendHeaders([(header::SET_COOKIE, state_cookie(&state.config, "", 0))]),
-        Redirect::temporary(&location),
-    )
-}
-
-/// `__Host-` keeps other subdomains from setting the cookie, but requires HTTPS.
-fn state_cookie_name(config: &AppConfig) -> &'static str {
-    if config.oauth_redirect_base.starts_with("https://") {
-        "__Host-oauth_state"
-    } else {
-        "oauth_state"
+) -> AppResult<impl IntoResponse> {
+    if let Some(token) = session_token(&headers) {
+        services::auth::end_session(&state.db, &token).await?;
     }
+    Ok((StatusCode::NO_CONTENT, logged_out()))
 }
 
-fn state_cookie(config: &AppConfig, value: &str, max_age_secs: u32) -> String {
-    let secure = if config.oauth_redirect_base.starts_with("https://") {
-        "; Secure"
-    } else {
-        ""
-    };
-    format!(
-        "{}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}{secure}",
-        state_cookie_name(config),
+pub async fn logout_everywhere(
+    State(state): State<AppState>,
+    session: Session,
+) -> AppResult<impl IntoResponse> {
+    services::auth::end_all_sessions(&state.db, session.user_id).await?;
+    Ok((StatusCode::NO_CONTENT, logged_out()))
+}
+
+pub async fn get_me(
+    State(state): State<AppState>,
+    session: Session,
+) -> AppResult<Json<AccountResponse>> {
+    let account = services::auth::get_account(&state.db, session.user_id).await?;
+    Ok(Json(account))
+}
+
+pub async fn change_password(
+    State(state): State<AppState>,
+    Client(client): Client,
+    session: Session,
+    JsonBody(payload): JsonBody<ChangePasswordRequest>,
+) -> AppResult<StatusCode> {
+    services::auth::change_password(&state.db, &state.limits, &client, &session, payload).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn delete_me(
+    State(state): State<AppState>,
+    Client(client): Client,
+    session: Session,
+    JsonBody(payload): JsonBody<DeleteAccountRequest>,
+) -> AppResult<impl IntoResponse> {
+    services::auth::delete_account(
+        &state.db,
+        &state.limits,
+        &client,
+        session.user_id,
+        payload.password,
     )
+    .await?;
+    Ok((StatusCode::NO_CONTENT, logged_out()))
 }
 
-fn has_state_cookie(config: &AppConfig, headers: &HeaderMap, nonce: &str) -> bool {
-    !nonce.is_empty()
-        && headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(';'))
-            .filter_map(|pair| pair.trim().split_once('='))
-            .any(|(name, value)| name == state_cookie_name(config) && value == nonce)
+fn logged_in(token: &str) -> SetCookie {
+    AppendHeaders([(
+        header::SET_COOKIE,
+        session_cookie(token, COOKIE_MAX_AGE_SECS),
+    )])
+}
+
+fn logged_out() -> SetCookie {
+    AppendHeaders([(header::SET_COOKIE, session_cookie("", 0))])
 }

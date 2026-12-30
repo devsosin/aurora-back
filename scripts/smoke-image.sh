@@ -38,8 +38,7 @@ for _ in $(seq 90); do
 done
 
 docker run -d --name "$name-app" --network "$name" \
-    -e DATABASE_URL="postgres://postgres:postgres@$name-db:5432/postgres" \
-    -e JWT_SECRET=smoke "$image" > /dev/null
+    -e DATABASE_URL="postgres://postgres:postgres@$name-db:5432/postgres" "$image" > /dev/null
 answers
 [ "$(docker exec "$name-app" id -u)" != 0 ] || { echo "runs as root"; exit 1; }
 

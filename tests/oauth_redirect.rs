@@ -27,6 +27,7 @@ fn config() -> AppConfig {
     AppConfig {
         allowed_redirect_urls: vec![EXTRA.to_string()],
         google_client_id: Some("test-client".to_string()),
+        login_providers: vec!["google".to_string()],
         ..test_config()
     }
 }

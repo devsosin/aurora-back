@@ -308,32 +308,6 @@ async fn a_closed_place_leaves_the_lists_and_can_still_be_found(db: PgPool) {
     assert_eq!(everything(&db).await, before);
 }
 
-#[sqlx::test(migrations = "./migrations")]
-async fn a_closed_place_stays_saved(db: PgPool) {
-    seed(&db, 9).await;
-    let user = json!({
-        "email": "user@example.com",
-        "nickname": "tester",
-        "password": "password123",
-        "passwordConfirm": "password123",
-    });
-    let app = app(db.clone(), test_config());
-    post_json(app.clone(), "/v1/auth/signup", user.clone()).await;
-    let (_, login) = post_json(app.clone(), "/v1/auth/login", user).await;
-    let token = login["accessToken"].as_str();
-    run(
-        &db,
-        "INSERT INTO tb_bookmark (user_id, bookmark_type, place_id)
-             SELECT id, 'PLACE', 1 FROM tb_user",
-    )
-    .await;
-    let (_, before) = get_json(app.clone(), "/v1/bookmarks", token).await;
-    assert_eq!(before["bookmarks"][0]["place"]["id"], CLOSED);
-    fact(&db, CLOSED, "closed", "NULL", "NULL").await;
-    let (_, after) = get_json(app, "/v1/bookmarks", token).await;
-    assert_eq!(after, before);
-}
-
 /// Eight places are just enough for a city, and seven for a chosen list with one facility.
 #[sqlx::test(migrations = "./migrations")]
 async fn a_city_does_not_disappear_when_places_close(db: PgPool) {

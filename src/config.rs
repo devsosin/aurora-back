@@ -1,7 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 /// Callback address of the live frontend; always allowed.
 const PRODUCTION_REDIRECT_URL: &str = "https://aurora.sosin.biz/auth/callback";
+
+/// Names that `LOGIN_PROVIDERS` takes.
+const PROVIDERS: [&str; 3] = ["kakao", "google", "naver"];
 
 #[derive(Clone)]
 pub struct AppConfig {
@@ -15,6 +18,8 @@ pub struct AppConfig {
     pub frontend_redirect_url: String,
     /// Frontend addresses allowed in addition to the default and the production one
     pub allowed_redirect_urls: Vec<String>,
+    /// Providers whose social login is open; empty closes all of them
+    pub login_providers: Vec<String>,
     // OAuth credentials — optional; server starts without them
     pub google_client_id: Option<String>,
     pub google_client_secret: Option<String>,
@@ -45,9 +50,12 @@ impl AppConfig {
                 .unwrap_or_else(|_| "http://localhost:3001".to_string()),
             frontend_redirect_url: std::env::var("FRONTEND_REDIRECT_URL")
                 .unwrap_or_else(|_| PRODUCTION_REDIRECT_URL.to_string()),
-            allowed_redirect_urls: parse_url_list(
+            allowed_redirect_urls: parse_list(
                 &std::env::var("ALLOWED_REDIRECT_URLS").unwrap_or_default(),
             ),
+            login_providers: parse_providers(
+                &std::env::var("LOGIN_PROVIDERS").unwrap_or_default(),
+            )?,
             google_client_id: std::env::var("GOOGLE_CLIENT_ID").ok(),
             google_client_secret: std::env::var("GOOGLE_CLIENT_SECRET").ok(),
             kakao_client_id: std::env::var("KAKAO_CLIENT_ID").ok(),
@@ -58,13 +66,24 @@ impl AppConfig {
     }
 }
 
-fn parse_url_list(value: &str) -> Vec<String> {
+fn parse_list(value: &str) -> Vec<String> {
     value
         .split(',')
         .map(str::trim)
-        .filter(|url| !url.is_empty())
+        .filter(|item| !item.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+fn parse_providers(value: &str) -> Result<Vec<String>> {
+    let providers = parse_list(value);
+    if let Some(unknown) = providers.iter().find(|p| !PROVIDERS.contains(&p.as_str())) {
+        bail!(
+            "LOGIN_PROVIDERS has the unknown name '{unknown}'. Use any of: {}",
+            PROVIDERS.join(", ")
+        );
+    }
+    Ok(providers)
 }
 
 #[cfg(test)]
@@ -74,9 +93,21 @@ mod tests {
     #[test]
     fn parses_comma_separated_urls() {
         assert_eq!(
-            parse_url_list(" http://a/x, ,http://b/y,"),
+            parse_list(" http://a/x, ,http://b/y,"),
             ["http://a/x", "http://b/y"]
         );
-        assert!(parse_url_list("").is_empty());
+        assert!(parse_list("").is_empty());
+    }
+
+    #[test]
+    fn takes_known_providers_only() {
+        assert!(parse_providers("").unwrap().is_empty());
+        assert_eq!(
+            parse_providers("kakao, google,naver").unwrap(),
+            ["kakao", "google", "naver"]
+        );
+        for unknown in ["apple", "Kakao", "kakao;google"] {
+            assert!(parse_providers(unknown).is_err(), "{unknown}");
+        }
     }
 }

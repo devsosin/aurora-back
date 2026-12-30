@@ -135,6 +135,23 @@ nginx 는 다른 서비스도 함께 처리한다. 그래서 **재시작하지 �
 
 한 번에 5건까지 받고, 그 뒤로는 12초마다 1건을 받는다.
 
+## 쓰지 않는 로그인 API 정리
+
+마이그레이션이 없고 테이블과 그 안의 내용은 그대로다. 위의 "배포하기" 2번부터 따른다. 서버의 환경변수는 바꾸지 않아도 된다.
+
+- 이메일 가입과 로그인(`/v1/auth/signup`, `/v1/auth/login`), 북마크(`/v1/bookmarks*`)가 없어진다. 지금 화면은 쓰지 않는다.
+- 소셜 로그인은 `LOGIN_PROVIDERS` 에 적은 제공자만 열린다. **설정하지 않으면 모두 닫힌다.** `kakao`, `google`, `naver` 가 아닌 이름이 있으면 서버가 시작하지 않는다. compose 파일에 `environment:` 로 하나씩 적는 방식이면, 열 때 그 목록에도 더해야 한다.
+- 앱의 요청 로그에는 경로만 남는다. nginx 접속 기록은 이 배포와 상관없이 지금과 같다.
+
+배포한 뒤 확인한다. 둘 다 404 여야 한다.
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST https://aurora.sosin.biz/v1/auth/signup
+curl -s -o /dev/null -w '%{http_code}\n' https://aurora.sosin.biz/v1/auth/oauth/google
+```
+
+이전 이미지로 돌아가면 없앤 API 가 다시 열린다.
+
 ## 되돌리기
 
 위 명령에 이전 SHA 를 넣는다. 이전 SHA 는 Actions 의 Deploy 실행 목록 제목에 있다. GitHub 를 쓸 수 없으면 서버에서:

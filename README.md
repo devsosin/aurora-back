@@ -28,9 +28,13 @@ NAVER_CLIENT_SECRET=
 
 OAUTH_REDIRECT_BASE=http://localhost:3001
 FRONTEND_REDIRECT_URL=https://aurora.sosin.biz/auth/callback
+LOGIN_PROVIDERS=
 ```
 ## Social login
 
+No screen uses login yet. There is no signup or password login and no bookmark API; their tables stay.
+
+- `LOGIN_PROVIDERS`: providers whose social login is open, comma-separated: `kakao`, `google`, `naver`. Empty if unset. For any other provider the start and callback requests return 404. An unknown name stops the server at start.
 - `FRONTEND_REDIRECT_URL`: default frontend callback address. `https://aurora.sosin.biz/auth/callback` if unset.
 - `ALLOWED_REDIRECT_URLS`: more allowed callback addresses, comma-separated. Use it for local development.
 - `redirect_uri` is accepted only if it equals one of these strings or `https://aurora.sosin.biz/auth/callback` exactly. Otherwise the start request returns 400.

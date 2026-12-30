@@ -2,12 +2,10 @@
 
 mod common;
 
-use axum::http::StatusCode;
 use backend::services::oauth::{find_or_create_user, OAuthUser};
-use serde_json::json;
 use sqlx::PgPool;
 
-use common::{app, post_json, test_config};
+use common::test_config;
 
 const EMAIL: &str = "user@example.com";
 
@@ -20,19 +18,16 @@ fn social_user(provider_id: &str) -> OAuthUser {
     }
 }
 
-async fn signup(db: &PgPool) {
-    let (status, _) = post_json(
-        app(db.clone(), test_config()),
-        "/v1/auth/signup",
-        json!({
-            "email": EMAIL,
-            "nickname": "tester",
-            "password": "password123",
-            "passwordConfirm": "password123",
-        }),
+/// An account of the removed email login; its rows stay in the table.
+async fn password_account(db: &PgPool) {
+    sqlx::query(
+        "INSERT INTO tb_user (email, oauth_provider, oauth_id, nickname, password_hash)
+         VALUES ($1, 'local', $1, 'tester', 'unused')",
     )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
+    .bind(EMAIL)
+    .execute(db)
+    .await
+    .unwrap();
 }
 
 async fn accounts(db: &PgPool) -> Vec<(String, String)> {
@@ -44,7 +39,7 @@ async fn accounts(db: &PgPool) -> Vec<(String, String)> {
 
 #[sqlx::test(migrations = "./migrations")]
 async fn matching_email_does_not_join_a_password_account(db: PgPool) {
-    signup(&db).await;
+    password_account(&db).await;
 
     let result = find_or_create_user("google", social_user("g1"), &test_config(), &db).await;
 
@@ -73,7 +68,7 @@ async fn returning_social_user_gets_the_same_account(db: PgPool) {
 
 #[sqlx::test(migrations = "./migrations")]
 async fn already_linked_password_account_keeps_working(db: PgPool) {
-    signup(&db).await;
+    password_account(&db).await;
     sqlx::query("UPDATE tb_user SET oauth_provider = 'google', oauth_id = 'g1'")
         .execute(&db)
         .await

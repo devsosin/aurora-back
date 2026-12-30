@@ -35,12 +35,6 @@ impl From<sqlx::Error> for AppError {
     }
 }
 
-impl From<bcrypt::BcryptError> for AppError {
-    fn from(e: bcrypt::BcryptError) -> Self {
-        AppError::Internal(e.into())
-    }
-}
-
 impl From<jsonwebtoken::errors::Error> for AppError {
     fn from(e: jsonwebtoken::errors::Error) -> Self {
         AppError::Internal(e.into())

@@ -45,27 +45,6 @@ async fn every_place_response_works_without_google_values(db: PgPool) {
     let (status, body) = get_json(app.clone(), "/v1/places/1/mentions", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body.as_array().unwrap().len(), 1);
-
-    let account = json!({
-        "email": "user@example.com",
-        "nickname": "tester",
-        "password": "password123",
-        "passwordConfirm": "password123",
-    });
-    let (status, _) = post_json(app.clone(), "/v1/auth/signup", account.clone()).await;
-    assert_eq!(status, StatusCode::CREATED);
-    let (_, login) = post_json(app.clone(), "/v1/auth/login", account).await;
-    sqlx::query(
-        "INSERT INTO tb_bookmark (user_id, bookmark_type, place_id)
-         SELECT id, 'PLACE', 1 FROM tb_user",
-    )
-    .execute(&db)
-    .await
-    .unwrap();
-    let token = login["accessToken"].as_str().unwrap();
-    let (status, body) = get_json(app, "/v1/bookmarks", Some(token)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["bookmarks"][0]["place"]["name"], "Seoul A");
 }
 
 #[sqlx::test(migrations = "./migrations")]

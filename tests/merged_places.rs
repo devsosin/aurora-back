@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
-use common::{app, get_json, post_json, test_config};
+use common::{app, get_json, log_in, post_json, test_config};
 
 /// Places 1 and 2 are one tower in Taipei, 3 is a noodle shop there, 4 is a tower in Osaka.
 /// Articles: 1 visits only place 1; 2 visits only place 2; 3 visits 1, 2, 1, 3, 3; 4 visits 4.
@@ -110,20 +110,6 @@ async fn places(db: &PgPool, name: &str, city: Option<&str>) -> Vec<(i64, Option
         .collect()
 }
 
-async fn log_in(db: &PgPool) -> String {
-    let user = json!({
-        "email": "user@example.com",
-        "nickname": "tester",
-        "password": "password123",
-        "passwordConfirm": "password123",
-    });
-    let app = app(db.clone(), test_config());
-    let (status, _) = post_json(app.clone(), "/v1/auth/signup", user.clone()).await;
-    assert_eq!(status, StatusCode::CREATED);
-    let (_, login) = post_json(app, "/v1/auth/login", user).await;
-    login["accessToken"].as_str().unwrap().to_owned()
-}
-
 /// Every read that shows places, for a logged-in user.
 async fn everything(db: &PgPool, token: &str) -> Vec<Value> {
     let mut all = Vec::new();
@@ -135,7 +121,6 @@ async fn everything(db: &PgPool, token: &str) -> Vec<Value> {
         "/v1/places/1/mentions",
         "/v1/places/2/mentions",
         "/v1/places/search?name=101",
-        "/v1/bookmarks",
     ] {
         all.push(get(db, uri, Some(token)).await);
     }
@@ -311,30 +296,22 @@ async fn the_map_has_one_pin(db: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn bookmarks_follow_the_merge(db: PgPool) {
+async fn a_bookmarked_pin_follows_the_merge(db: PgPool) {
     seed(&db).await;
-    let access_token = log_in(&db).await;
-    let token = Some(access_token.as_str());
-    let bookmark = |id: i64, place_id: i32| {
-        sqlx::query(
-            "INSERT INTO tb_bookmark (id, user_id, bookmark_type, place_id, created_at)
-             SELECT $1, id, 'PLACE', $2, TIMESTAMPTZ '2026-01-01' + $1 * INTERVAL '1 day'
-             FROM tb_user",
-        )
-        .bind(id)
-        .bind(place_id)
-        .execute(&db)
-    };
-    bookmark(100, 2).await.unwrap();
+    let token = log_in(&db).await;
+    sqlx::query(
+        "INSERT INTO tb_bookmark (user_id, bookmark_type, place_id)
+         SELECT id, 'PLACE', 2 FROM tb_user",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
     merge(&db).await;
 
-    let list = get(&db, "/v1/bookmarks", token).await;
-    assert_eq!(list["bookmarks"][0]["place"]["id"], 1);
-    assert_eq!(list["bookmarks"][0]["targetId"], 1);
     let map = json!({ "bounds": { "north": 26.0, "south": 25.0, "east": 122.0, "west": 121.0 } });
     let request = axum::http::Request::post("/v1/map/places")
         .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {access_token}"))
+        .header("authorization", format!("Bearer {token}"))
         .body(axum::body::Body::from(map.to_string()))
         .unwrap();
     let response = common::send(app(db.clone(), test_config()), request).await;
@@ -345,47 +322,6 @@ async fn bookmarks_follow_the_merge(db: PgPool) {
     assert_eq!(pins[0]["id"], 1);
     assert_eq!(pins[0]["isBookmarked"], true);
     assert_eq!(pins[1]["isBookmarked"], false);
-
-    // Both places bookmarked: one entry, and it does not come back after it is deleted.
-    bookmark(101, 1).await.unwrap();
-    bookmark(102, 3).await.unwrap();
-    let list = get(&db, "/v1/bookmarks", token).await;
-    assert_eq!(list["total"], 2);
-    assert_eq!(ints(&list["bookmarks"], "/id"), [102, 101]);
-    let user_id: i64 = sqlx::query_scalar("SELECT id FROM tb_user")
-        .fetch_one(&db)
-        .await
-        .unwrap();
-    backend::services::bookmark::delete_bookmark(&db, user_id, 101)
-        .await
-        .unwrap();
-    let list = get(&db, "/v1/bookmarks", token).await;
-    assert_eq!(ints(&list["bookmarks"], "/id"), [102]);
-}
-
-/// Without a merge two bookmarks of one place stay two, and deleting one leaves the other.
-#[sqlx::test(migrations = "./migrations")]
-async fn bookmarks_without_a_merge_are_as_before(db: PgPool) {
-    seed(&db).await;
-    let token = log_in(&db).await;
-    sqlx::query(
-        "INSERT INTO tb_bookmark (id, user_id, bookmark_type, place_id)
-         SELECT b.id, u.id, 'PLACE', b.place_id
-         FROM tb_user u, (VALUES (100, 1), (101, 1), (102, 2)) AS b(id, place_id)",
-    )
-    .execute(&db)
-    .await
-    .unwrap();
-    let total = |list: Value| list["total"].as_i64().unwrap();
-    assert_eq!(total(get(&db, "/v1/bookmarks", Some(&token)).await), 3);
-    let user_id: i64 = sqlx::query_scalar("SELECT id FROM tb_user")
-        .fetch_one(&db)
-        .await
-        .unwrap();
-    backend::services::bookmark::delete_bookmark(&db, user_id, 100)
-        .await
-        .unwrap();
-    assert_eq!(total(get(&db, "/v1/bookmarks", Some(&token)).await), 2);
 }
 
 #[sqlx::test(migrations = "./migrations")]

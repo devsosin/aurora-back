@@ -107,7 +107,7 @@ quick() {
                 ;;
             tests/*) all=1 ;;
             src/services/oauth.rs) src=1; add oauth_account oauth_redirect ;;
-            src/*/article.rs | src/*/bookmark.rs) src=1; add unlinked_places ;;
+            src/*/article.rs) src=1; add unlinked_places ;;
             src/*/place.rs) src=1; add api unlinked_places ;;
             src/*) all=1 ;;
             *) continue ;;

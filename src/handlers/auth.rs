@@ -1,15 +1,14 @@
 use axum::{
-    extract::{Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    async_trait,
+    extract::{FromRequestParts, Path, Query, State},
+    http::{header, request::Parts, HeaderMap},
     response::{AppendHeaders, IntoResponse, Redirect},
-    Json,
 };
 use serde::Deserialize;
-use validator::Validate;
 
 use crate::{
     config::AppConfig,
-    dto::auth::{AuthResponse, LoginRequest, OAuthCallbackQuery, SignupRequest},
+    dto::auth::OAuthCallbackQuery,
     error::{AppError, AppResult},
     services, AppState,
 };
@@ -21,41 +20,33 @@ pub struct OAuthUrlQuery {
     pub redirect_uri: String,
 }
 
-pub async fn signup(
-    State(state): State<AppState>,
-    Json(payload): Json<SignupRequest>,
-) -> AppResult<(StatusCode, Json<AuthResponse>)> {
-    payload
-        .validate()
-        .map_err(|e| AppError::Validation(e.to_string()))?;
+/// A provider of the path that `LOGIN_PROVIDERS` opens; any other answers 404.
+/// Put it before the other extractors, so that a closed one asks for no parameters.
+pub struct OpenProvider(String);
 
-    if payload.password != payload.password_confirm {
-        return Err(AppError::Validation(
-            "비밀번호가 일치하지 않습니다.".to_string(),
-        ));
+#[async_trait]
+impl FromRequestParts<AppState> for OpenProvider {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        Path::<String>::from_request_parts(parts, state)
+            .await
+            .ok()
+            .map(|Path(provider)| provider)
+            .filter(|provider| state.config.login_providers.contains(provider))
+            .map(OpenProvider)
+            .ok_or_else(|| AppError::NotFound("사용할 수 없는 로그인 방법입니다.".to_string()))
     }
-
-    let response = services::auth::signup(&state.db, &state.config, payload).await?;
-    Ok((StatusCode::CREATED, Json(response)))
-}
-
-pub async fn login(
-    State(state): State<AppState>,
-    Json(payload): Json<LoginRequest>,
-) -> AppResult<Json<AuthResponse>> {
-    payload
-        .validate()
-        .map_err(|e| AppError::Validation(e.to_string()))?;
-
-    let response = services::auth::login(&state.db, &state.config, payload).await?;
-    Ok(Json(response))
 }
 
 /// Redirects the browser to the provider's OAuth authorization page.
 /// `state` carries a random value, also set as a cookie, and the frontend callback URL.
 pub async fn oauth_url(
     State(state): State<AppState>,
-    Path(provider): Path<String>,
+    OpenProvider(provider): OpenProvider,
     Query(params): Query<OAuthUrlQuery>,
 ) -> AppResult<impl IntoResponse> {
     let redirect_uri = state
@@ -82,7 +73,7 @@ pub async fn oauth_url(
 /// ?access_token=JWT&user=URL_ENCODED_JSON.
 pub async fn oauth_callback(
     State(state): State<AppState>,
-    Path(provider): Path<String>,
+    OpenProvider(provider): OpenProvider,
     Query(params): Query<OAuthCallbackQuery>,
     headers: HeaderMap,
 ) -> impl IntoResponse {

@@ -4,7 +4,7 @@ use backend::{
     config::AppConfig,
     routes,
     services::{self, map::MapCache},
-    AppState,
+    AppState, DEFAULT_LOG_FILTER,
 };
 use dotenvy::dotenv;
 use sqlx::postgres::PgPoolOptions;
@@ -18,7 +18,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "aurora_back=debug,tower_http=debug".into()),
+                .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into()),
         )
         .with(tracing_subscriber::fmt::layer())
         .init();

@@ -14,6 +14,9 @@ use sqlx::PgPool;
 use config::AppConfig;
 use services::map::MapCache;
 
+/// What is logged when `RUST_LOG` is not set.
+pub const DEFAULT_LOG_FILTER: &str = "aurora_back=debug,tower_http=debug";
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: PgPool,

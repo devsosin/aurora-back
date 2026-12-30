@@ -203,48 +203,6 @@ async fn place_mentions_and_map_with_unlinked_places(db: PgPool) {
     }
 }
 
-#[sqlx::test(migrations = "./migrations")]
-async fn bookmarks_survive_unlinking(db: PgPool) {
-    seed(&db).await;
-    let app = app(db.clone(), test_config());
-    let (status, _) = post_json(
-        app.clone(),
-        "/v1/auth/signup",
-        json!({
-            "email": "user@example.com",
-            "nickname": "tester",
-            "password": "password123",
-            "passwordConfirm": "password123",
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let (_, login) = post_json(
-        app.clone(),
-        "/v1/auth/login",
-        json!({ "email": "user@example.com", "password": "password123" }),
-    )
-    .await;
-    sqlx::query(
-        "INSERT INTO tb_bookmark (user_id, bookmark_type, article_id, place_id)
-         SELECT u.id, b.* FROM tb_user u,
-             (VALUES ('ARTICLE', 2, NULL), ('PLACE', NULL, 2)) AS b(type, article_id, place_id)",
-    )
-    .execute(&db)
-    .await
-    .unwrap();
-
-    unlink(&db, &[2, 4]).await;
-
-    let token = login["accessToken"].as_str().unwrap();
-    let (status, body) = get_json(app, "/v1/bookmarks", Some(token)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["total"], 2);
-    let bookmarks = body["bookmarks"].as_array().unwrap();
-    assert!(bookmarks.iter().any(|b| b["article"]["id"] == 2));
-    assert!(bookmarks.iter().any(|b| b["place"]["id"] == 2));
-}
-
 /// The log alone is enough to put a batch back.
 #[sqlx::test(migrations = "./migrations")]
 async fn change_log_can_undo_a_batch(db: PgPool) {

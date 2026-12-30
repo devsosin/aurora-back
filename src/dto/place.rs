@@ -29,6 +29,7 @@ pub struct PlacePinResponse {
     pub lng: f64,
     /// Number of places in this cluster (1 = individual place)
     pub count: i32,
+    /// Always false: there is no bookmark API
     pub is_bookmarked: bool,
     /// Never closed: such places are not on the map. None for a cluster of several places
     pub status: Option<PlaceStatus>,

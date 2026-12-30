@@ -80,7 +80,7 @@ async fn search(db: &PgPool, body: Value) -> (Vec<i64>, i64, bool) {
 }
 
 async fn get(db: &PgPool, uri: &str) -> Value {
-    let (status, body) = get_json(app(db.clone(), test_config()), uri, None).await;
+    let (status, body) = get_json(app(db.clone(), test_config()), uri).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body
 }

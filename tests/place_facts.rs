@@ -69,7 +69,7 @@ async fn fact(db: &PgPool, place: i32, kind: &str, starts: &str, ends: &str) {
 }
 
 async fn get(db: &PgPool, uri: &str) -> Value {
-    let (status, body) = get_json(app(db.clone(), test_config()), &encode(uri), None).await;
+    let (status, body) = get_json(app(db.clone(), test_config()), &encode(uri)).await;
     assert_eq!(status, StatusCode::OK, "{uri}: {body}");
     body
 }

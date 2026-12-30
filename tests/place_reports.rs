@@ -66,7 +66,7 @@ async fn check(db: &PgPool, place: i32, kind: &str, day: i32, batch: &str) {
 }
 
 async fn reports(db: &PgPool) -> Value {
-    let (status, body) = get_json(app(db.clone(), test_config()), "/v1/reports", None).await;
+    let (status, body) = get_json(app(db.clone(), test_config()), "/v1/reports").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body
 }
@@ -165,8 +165,8 @@ async fn a_report_changes_nothing_that_visitors_see(db: PgPool) {
     seed(&db).await;
     let place = || async {
         let app = app(db.clone(), test_config());
-        let detail = get_json(app.clone(), "/v1/places/1", None).await;
-        let found = get_json(app, "/v1/places/search?name=place", None).await;
+        let detail = get_json(app.clone(), "/v1/places/1").await;
+        let found = get_json(app, "/v1/places/search?name=place").await;
         [detail, found]
     };
     let before = place().await;

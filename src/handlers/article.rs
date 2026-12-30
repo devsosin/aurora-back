@@ -8,17 +8,14 @@ use crate::{
         ArticleRouteResponse, ArticleSummaryResponse, SearchArticlesRequest, SearchArticlesResponse,
     },
     error::AppResult,
-    middleware::auth::OptionalAuthUser,
     services, AppState,
 };
 
 pub async fn search_articles(
     State(state): State<AppState>,
-    OptionalAuthUser(auth): OptionalAuthUser,
     Json(payload): Json<SearchArticlesRequest>,
 ) -> AppResult<Json<SearchArticlesResponse>> {
-    let user_id = auth.map(|u| u.user_id);
-    let articles = services::article::search_articles(&state.db, payload, user_id).await?;
+    let articles = services::article::search_articles(&state.db, payload).await?;
     Ok(Json(articles))
 }
 

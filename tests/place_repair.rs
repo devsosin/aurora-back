@@ -38,11 +38,11 @@ async fn every_place_response_works_without_google_values(db: PgPool) {
     assert_eq!(pins[0]["name"], "Seoul A");
 
     for uri in ["/v1/articles/1", "/v1/articles/1/route"] {
-        let (status, body) = get_json(app.clone(), uri, None).await;
+        let (status, body) = get_json(app.clone(), uri).await;
         assert_eq!(status, StatusCode::OK, "{uri}: {body}");
         assert!(body.to_string().contains("Seoul B"), "{uri}: {body}");
     }
-    let (status, body) = get_json(app.clone(), "/v1/places/1/mentions", None).await;
+    let (status, body) = get_json(app.clone(), "/v1/places/1/mentions").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body.as_array().unwrap().len(), 1);
 }

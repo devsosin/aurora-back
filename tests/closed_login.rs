@@ -1,9 +1,6 @@
-//! The login API that no screen uses is gone, and social login is closed unless
-//! `LOGIN_PROVIDERS` names the provider. None of these requests reaches the database.
+//! Social login and the bookmark API are gone. None of these requests reaches the database.
 
 mod common;
-
-use std::process::Command;
 
 use axum::{
     body::Body,
@@ -26,8 +23,6 @@ async fn status(method: Method, uri: &str) -> StatusCode {
 #[tokio::test]
 async fn removed_routes_answer_not_found() {
     for (method, uri) in [
-        (Method::POST, "/v1/auth/signup"),
-        (Method::POST, "/v1/auth/login"),
         (Method::GET, "/v1/bookmarks"),
         (Method::POST, "/v1/bookmarks"),
         (Method::DELETE, "/v1/bookmarks/1"),
@@ -43,7 +38,7 @@ async fn removed_routes_answer_not_found() {
 }
 
 #[tokio::test]
-async fn closed_providers_answer_not_found() {
+async fn social_login_answers_not_found() {
     // Also without the parameters the handlers ask for, and for names that do not exist.
     for provider in ["google", "kakao", "naver", "other"] {
         for uri in [
@@ -58,25 +53,5 @@ async fn closed_providers_answer_not_found() {
 
             assert_eq!(found, StatusCode::NOT_FOUND, "{uri}");
         }
-    }
-}
-
-#[test]
-fn unknown_provider_name_stops_the_server() {
-    let output = Command::new(env!("CARGO_BIN_EXE_backend"))
-        // Away from the repository, so that no local settings file is read.
-        .current_dir(std::env::temp_dir())
-        .envs([
-            ("DATABASE_URL", "postgres://unset@127.0.0.1:1/unset"),
-            ("JWT_SECRET", "test-secret"),
-            ("LOGIN_PROVIDERS", "kakao,apple"),
-        ])
-        .output()
-        .unwrap();
-
-    assert!(!output.status.success());
-    let message = String::from_utf8_lossy(&output.stderr);
-    for part in ["LOGIN_PROVIDERS", "apple", "kakao, google, naver"] {
-        assert!(message.contains(part), "{message}");
     }
 }

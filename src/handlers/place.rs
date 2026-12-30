@@ -10,17 +10,14 @@ use crate::{
         PlaceReasonsResponse, PlaceSearchItem, SearchPlacesQuery,
     },
     error::AppResult,
-    middleware::auth::OptionalAuthUser,
     services, AppState,
 };
 
 pub async fn get_map_places(
     State(state): State<AppState>,
-    OptionalAuthUser(auth): OptionalAuthUser,
     Json(payload): Json<MapPlacesRequest>,
 ) -> AppResult<Json<Vec<PlacePinResponse>>> {
-    let user_id = auth.map(|u| u.user_id);
-    let places = services::place::get_map_places(&state.db, payload, user_id).await?;
+    let places = services::place::get_map_places(&state.db, payload).await?;
     Ok(Json(places))
 }
 

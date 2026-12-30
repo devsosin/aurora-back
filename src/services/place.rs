@@ -122,7 +122,6 @@ struct PlaceReasonRow {
 pub async fn get_map_places(
     db: &PgPool,
     req: MapPlacesRequest,
-    user_id: Option<i64>,
 ) -> AppResult<Vec<PlacePinResponse>> {
     let b = &req.bounds;
     let categories = req.categories.as_ref().filter(|c| !c.is_empty()).cloned();
@@ -132,7 +131,7 @@ pub async fn get_map_places(
     if span >= CLUSTER_THRESHOLD {
         get_clustered_places(db, b.west, b.south, b.east, b.north, categories, span).await
     } else {
-        get_individual_places(db, b.west, b.south, b.east, b.north, categories, user_id).await
+        get_individual_places(db, b.west, b.south, b.east, b.north, categories).await
     }
 }
 
@@ -143,7 +142,6 @@ async fn get_individual_places(
     east: f64,
     north: f64,
     categories: Option<Vec<String>>,
-    user_id: Option<i64>,
 ) -> AppResult<Vec<PlacePinResponse>> {
     let rows = sqlx::query_as::<_, PlacePinRow>(&format!(
         r#"
@@ -169,29 +167,10 @@ async fn get_individual_places(
     .await
     .context("지도 장소 조회 중 오류가 발생했습니다.")?;
 
-    let bookmarked_ids: std::collections::HashSet<i32> = if let Some(uid) = user_id {
-        let place_ids: Vec<i32> = rows.iter().map(|r| r.id).collect();
-        sqlx::query_scalar(
-            "SELECT COALESCE(r.new_place_id, b.place_id) FROM tb_bookmark b \
-             LEFT JOIN tb_place_redirect r ON r.old_place_id = b.place_id \
-             WHERE b.user_id = $1 AND b.bookmark_type = 'PLACE' \
-               AND COALESCE(r.new_place_id, b.place_id) = ANY($2)",
-        )
-        .bind(uid)
-        .bind(&place_ids)
-        .fetch_all(db)
-        .await
-        .context("장소 북마크 확인 중 오류가 발생했습니다.")?
-        .into_iter()
-        .collect()
-    } else {
-        std::collections::HashSet::new()
-    };
-
     Ok(rows
         .into_iter()
         .map(|r| PlacePinResponse {
-            is_bookmarked: bookmarked_ids.contains(&r.id),
+            is_bookmarked: false,
             id: Some(r.id),
             name: Some(r.name),
             category: Some(r.category),
@@ -263,7 +242,7 @@ async fn get_clustered_places(
             lat: r.lat,
             lng: r.lng,
             count: r.count,
-            is_bookmarked: false, // clusters don't have individual bookmark state
+            is_bookmarked: false,
             status: r.status.map(|Json(status)| status),
         })
         .collect())

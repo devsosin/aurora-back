@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
-use common::{app, get_json, log_in, post_json, test_config};
+use common::{app, get_json, post_json, test_config};
 
 /// Places 1 and 2 are one tower in Taipei, 3 is a noodle shop there, 4 is a tower in Osaka.
 /// Articles: 1 visits only place 1; 2 visits only place 2; 3 visits 1, 2, 1, 3, 3; 4 visits 4.
@@ -59,8 +59,8 @@ async fn undo(db: &PgPool) {
         .unwrap();
 }
 
-async fn get(db: &PgPool, uri: &str, token: Option<&str>) -> Value {
-    let (status, body) = get_json(app(db.clone(), test_config()), uri, token).await;
+async fn get(db: &PgPool, uri: &str) -> Value {
+    let (status, body) = get_json(app(db.clone(), test_config()), uri).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body
 }
@@ -98,7 +98,7 @@ async fn places(db: &PgPool, name: &str, city: Option<&str>) -> Vec<(i64, Option
     if let Some(city) = city {
         uri += &format!("&city={}", encode(city));
     }
-    let found = get(db, &uri, None).await;
+    let found = get(db, &uri).await;
     let found = found.as_array().unwrap().iter();
     found
         .map(|place| {
@@ -110,8 +110,8 @@ async fn places(db: &PgPool, name: &str, city: Option<&str>) -> Vec<(i64, Option
         .collect()
 }
 
-/// Every read that shows places, for a logged-in user.
-async fn everything(db: &PgPool, token: &str) -> Vec<Value> {
+/// Every read that shows places.
+async fn everything(db: &PgPool) -> Vec<Value> {
     let mut all = Vec::new();
     for uri in [
         "/v1/articles/1",
@@ -122,7 +122,7 @@ async fn everything(db: &PgPool, token: &str) -> Vec<Value> {
         "/v1/places/2/mentions",
         "/v1/places/search?name=101",
     ] {
-        all.push(get(db, uri, Some(token)).await);
+        all.push(get(db, uri).await);
     }
     let taipei = json!({ "north": 26.0, "south": 25.0, "east": 122.0, "west": 121.0 });
     let asia = json!({ "north": 50.0, "south": 0.0, "east": 150.0, "west": 100.0 });
@@ -238,7 +238,7 @@ async fn place_search_ranks_whole_names_then_beginnings(db: PgPool) {
 async fn place_search_needs_a_name(db: PgPool) {
     for name in [" ".to_owned(), "x".repeat(256)] {
         let uri = format!("/v1/places/search?name={}", encode(&name));
-        let (status, _) = get_json(app(db.clone(), test_config()), &uri, None).await;
+        let (status, _) = get_json(app(db.clone(), test_config()), &uri).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 }
@@ -248,7 +248,7 @@ async fn articles_show_the_kept_place_once_in_a_row(db: PgPool) {
     seed(&db).await;
     merge(&db).await;
 
-    let article = get(&db, "/v1/articles/2", None).await;
+    let article = get(&db, "/v1/articles/2").await;
     assert_eq!(article["placeTimeline"][0]["place"]["id"], 1);
     assert_eq!(
         article["placeTimeline"][0]["place"]["name"],
@@ -256,12 +256,12 @@ async fn articles_show_the_kept_place_once_in_a_row(db: PgPool) {
     );
 
     // Stored as 1, 2, 1, 3, 3. The noodle shop was linked twice on purpose or not: not our call.
-    let timeline = &get(&db, "/v1/articles/3", None).await["placeTimeline"];
+    let timeline = &get(&db, "/v1/articles/3").await["placeTimeline"];
     assert_eq!(ints(timeline, "/place/id"), [1, 3, 3]);
     assert_eq!(ints(timeline, "/order"), [1, 4, 5]);
     // The first row had no text, so the next one's is not lost.
     assert_eq!(timeline[0]["reviewContext"], "lift");
-    let route = &get(&db, "/v1/articles/3/route", None).await["route"];
+    let route = &get(&db, "/v1/articles/3/route").await["route"];
     assert_eq!(ints(route, "/placeId"), [1, 3, 3]);
     assert_eq!(ints(route, "/sequence"), [1, 4, 5]);
 }
@@ -270,10 +270,10 @@ async fn articles_show_the_kept_place_once_in_a_row(db: PgPool) {
 async fn old_and_new_id_show_the_same_mentions(db: PgPool) {
     seed(&db).await;
     let uri = |id: i32| format!("/v1/places/{id}/mentions");
-    assert_eq!(ints(&get(&db, &uri(2), None).await, "/articleId"), [2, 3]);
+    assert_eq!(ints(&get(&db, &uri(2)).await, "/articleId"), [2, 3]);
     merge(&db).await;
     for id in [1, 2] {
-        let rows = get(&db, &uri(id), None).await;
+        let rows = get(&db, &uri(id)).await;
         assert_eq!(ints(&rows, "/articleId"), [1, 2, 3, 3, 3], "place {id}");
     }
 }
@@ -296,49 +296,12 @@ async fn the_map_has_one_pin(db: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn a_bookmarked_pin_follows_the_merge(db: PgPool) {
-    seed(&db).await;
-    let token = log_in(&db).await;
-    sqlx::query(
-        "INSERT INTO tb_bookmark (user_id, bookmark_type, place_id)
-         SELECT id, 'PLACE', 2 FROM tb_user",
-    )
-    .execute(&db)
-    .await
-    .unwrap();
-    merge(&db).await;
-
-    let map = json!({ "bounds": { "north": 26.0, "south": 25.0, "east": 122.0, "west": 121.0 } });
-    let request = axum::http::Request::post("/v1/map/places")
-        .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {token}"))
-        .body(axum::body::Body::from(map.to_string()))
-        .unwrap();
-    let response = common::send(app(db.clone(), test_config()), request).await;
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let pins: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(pins[0]["id"], 1);
-    assert_eq!(pins[0]["isBookmarked"], true);
-    assert_eq!(pins[1]["isBookmarked"], false);
-}
-
-#[sqlx::test(migrations = "./migrations")]
 async fn undo_restores_every_read(db: PgPool) {
     seed(&db).await;
-    let token = log_in(&db).await;
-    sqlx::query(
-        "INSERT INTO tb_bookmark (user_id, bookmark_type, place_id)
-         SELECT u.id, 'PLACE', p.id FROM tb_user u, tb_place p",
-    )
-    .execute(&db)
-    .await
-    .unwrap();
-    let before = everything(&db, &token).await;
+    let before = everything(&db).await;
 
     merge(&db).await;
-    let merged = everything(&db, &token).await;
+    let merged = everything(&db).await;
     for (before, merged) in before.iter().zip(&merged) {
         // The searches by area have the same articles; everything else shows the merge.
         if before.get("articles").is_none() && before["id"] != 1 {
@@ -347,7 +310,7 @@ async fn undo_restores_every_read(db: PgPool) {
     }
 
     undo(&db).await;
-    assert_eq!(everything(&db, &token).await, before);
+    assert_eq!(everything(&db).await, before);
 }
 
 #[sqlx::test(migrations = "./migrations")]

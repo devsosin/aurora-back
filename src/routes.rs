@@ -9,12 +9,6 @@ use crate::{handlers, AppState};
 
 pub fn create_router(state: AppState) -> Router {
     Router::new()
-        // Auth
-        .route("/v1/auth/oauth/:provider", get(handlers::auth::oauth_url))
-        .route(
-            "/v1/auth/oauth/:provider/callback",
-            get(handlers::auth::oauth_callback),
-        )
         // Articles
         .route(
             "/v1/articles/search",

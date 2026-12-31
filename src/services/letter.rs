@@ -173,6 +173,26 @@ mod tests {
         assert_eq!(korean_date(at), "2027년 1월 1일");
     }
 
+    /// Mails that the clean-up does not know stay in the Sent folder for ever.
+    #[test]
+    fn the_gmail_clean_up_knows_every_subject() {
+        let script = include_str!("../../scripts/gmail-cleanup.gs");
+        let at = Utc::now();
+        for letter in [
+            Letter::signup_code("000000"),
+            Letter::password_code("000000"),
+            Letter::account_exists(),
+            Letter::welcome(),
+            Letter::welcome_with_consent(at, "t"),
+            Letter::consent(true, at, "t"),
+            Letter::consent(false, at, "t"),
+            Letter::test(),
+        ] {
+            let subject = format!("'{}'", letter.subject);
+            assert!(script.contains(&subject), "{subject}");
+        }
+    }
+
     #[test]
     fn a_consent_result_names_sender_decision_and_date() {
         let at = "2026-12-30T03:00:00Z".parse().unwrap();

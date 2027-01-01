@@ -43,8 +43,13 @@ const MIN_VIEW_PLACES: usize = 8;
 /// Authors a place needs to fill the chosen list of a thin city.
 const MIN_FILL_AUTHORS: i64 = 2;
 /// Places farther from the middle of the city are none of its own. Its lists have them only as day
-/// trips.
+/// trips. See `city_radius_m`.
 pub(super) const CITY_RADIUS_M: f64 = 40_000.0;
+/// Cities whose shape `CITY_RADIUS_M` does not fit, with their own radius. 제주 is a whole island:
+/// 성산일출봉 and 우도 are about 40 km from the middle of its places.
+const OWN_RADII: [(&str, f64); 1] = [("제주", 60_000.0)];
+/// As the articles write the home country. Its cities have their own `DOMESTIC_` rules.
+pub(super) const DOMESTIC_COUNTRIES: [&str; 2] = ["한국", "대한민국"];
 /// The same for a main sight: one that this share of the authors who wrote about this city only
 /// name, and no fewer than `MIN_PLACE_AUTHORS`. Such a sight stays also when another city is nearer.
 const MAIN_SIGHT_RADIUS_M: f64 = 100_000.0;
@@ -53,6 +58,9 @@ const MAIN_SIGHT_SHARE: f64 = 0.25;
 /// of a tour through several cities may just pass through. The farthest one is Mont-Saint-Michel, at
 /// 283 km from Paris; behind it are places of another trip.
 const DAY_TRIP_RADIUS_M: f64 = 300_000.0;
+/// The same in the home country, thin cities included: 부산 and 경주 are a day trip apart, a trip to
+/// another region is none.
+const DOMESTIC_DAY_TRIP_RADIUS_M: f64 = 120_000.0;
 /// The same for a thin city, where fewer authors are enough if they are this share. So few say less,
 /// hence the shorter way.
 const THIN_DAY_TRIP_AUTHORS: i64 = 3;
@@ -321,6 +329,9 @@ const FACILITIES: [&str; 76] = [
 const FACILITY_ENDINGS: [&str; 3] = ["호텔", "리조트", "dm"];
 /// At the start of the name only: "Brewery" has it too.
 const FACILITY_STARTS: [&str; 1] = ["rewe"];
+/// At the end of the name, in the home country only. Not "역": many shops have the name of a station,
+/// and stations are left out by their category.
+const DOMESTIC_FACILITY_ENDINGS: [&str; 4] = ["터미널", "휴게소", "주차장", "공항"];
 /// Has the name of a facility and is none: a toy shop.
 const NO_FACILITY: &str = "팝마트";
 
@@ -463,6 +474,9 @@ pub(super) struct PlaceRow {
     pub(super) is_main_sight: bool,
     /// How far a day trip is from the middle of the city. None for the places of the city itself
     pub(super) day_trip_km: Option<f64>,
+    /// Whether the city is in `DOMESTIC_COUNTRIES`. Without a city, whether most of the articles
+    /// about the place are
+    pub(super) is_domestic: bool,
 }
 
 impl PlaceRow {
@@ -523,7 +537,11 @@ impl PlaceRow {
             && !name.contains(NO_FACILITY)
             && (FACILITIES.iter().any(|part| name.contains(part))
                 || FACILITY_ENDINGS.iter().any(|end| name.ends_with(end))
-                || FACILITY_STARTS.iter().any(|start| name.starts_with(start)))
+                || FACILITY_STARTS.iter().any(|start| name.starts_with(start))
+                || self.is_domestic
+                    && DOMESTIC_FACILITY_ENDINGS
+                        .iter()
+                        .any(|end| name.ends_with(end)))
     }
 
     /// Whether it is only the city `city` itself, as in "a base for trips", by its name.
@@ -576,6 +594,13 @@ impl PlaceRow {
             }),
         }
     }
+}
+
+/// How far from its middle the places of a city are its own.
+pub(super) fn city_radius_m(city: &str) -> f64 {
+    let mut own = OWN_RADII.into_iter();
+    own.find(|(name, _)| *name == city)
+        .map_or(CITY_RADIUS_M, |(_, metres)| metres)
 }
 
 fn way_there(place_id: i32) -> Option<&'static [&'static str]> {
@@ -720,6 +745,7 @@ async fn place_rows(
         "SELECT a.city[1] AS name WHERE cardinality(a.city) = 1"
     };
     let (famous_of, famous): (Vec<&str>, Vec<i32>) = FAMOUS_DAY_TRIPS.into_iter().unzip();
+    let (radius_of, radii): (Vec<&str>, Vec<f64>) = OWN_RADII.into_iter().unzip();
     let sql = format!(
         r#"
         WITH article AS MATERIALIZED (
@@ -759,11 +785,17 @@ async fn place_rows(
             FROM visit v JOIN tb_place p ON p.id = v.place_id
             WHERE v.is_only
             GROUP BY v.city
+        ), reach AS (
+            SELECT c.city, COALESCE(own.metres, $5) AS radius,
+                COALESCE(c.country = ANY($18), FALSE) AS is_domestic
+            FROM city c
+            LEFT JOIN unnest($19::text[], $20::float8[]) AS own(city, metres) ON own.city = c.city
         ), way AS MATERIALIZED (
-            SELECT v.city, v.place_id,
+            SELECT v.city, v.place_id, r.radius,
                 ST_DistanceSphere(p.geom, ST_SetSRID(ST_MakePoint(m.lng, m.lat), 4326)) AS metres
             FROM (SELECT DISTINCT city, place_id FROM visit) AS v
             JOIN middle m ON m.city = v.city
+            JOIN reach r ON r.city = v.city
             JOIN tb_place p ON p.id = v.place_id
         ), stat AS (
             SELECT v.city, v.place_id, way.metres,
@@ -774,7 +806,7 @@ async fn place_rows(
                 COALESCE(bool_or(v.has_reason), FALSE) AS has_reason
             FROM visit v
             JOIN way ON way.city = v.city AND way.place_id = v.place_id
-            WHERE v.is_only OR way.metres <= $5
+            WHERE v.is_only OR way.metres <= way.radius
                 OR (v.city, v.place_id) IN (SELECT * FROM unnest($16::text[], $17::int[]))
             GROUP BY v.city, v.place_id, way.metres
         )
@@ -785,10 +817,12 @@ async fn place_rows(
             ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng,
             s.authors, s.known, s.with_whom AS "with", s.has_reason, line.line,
             today.status, $8 AS is_thin, main.is_main_sight,
-            CASE WHEN s.metres > $5 THEN s.metres / 1000 END AS day_trip_km
+            CASE WHEN s.metres > r.radius THEN s.metres / 1000 END AS day_trip_km,
+            r.is_domestic
         FROM stat s
         JOIN city c ON c.city = s.city
         JOIN middle m ON m.city = s.city
+        JOIN reach r ON r.city = s.city
         JOIN tb_place p ON p.id = s.place_id
         LEFT JOIN {PLACE_LINES_SQL} AS line ON line.place_id = p.id
         LEFT JOIN {statuses} AS today ON today.place_id = p.id
@@ -796,10 +830,13 @@ async fn place_rows(
             SELECT p.category = ANY($9) AND s.own_authors >= $4 AND s.metres <= $11
                 AND s.own_authors >= $10 * c.own_authors AS is_main_sight
         ) AS main
-        WHERE s.metres <= $5 OR p.category = ANY($9) AND (
-            s.own_authors >= $4 AND s.metres <= $12
+        CROSS JOIN LATERAL (
+            SELECT CASE WHEN r.is_domestic THEN $21 ELSE $12 END AS metres
+        ) AS trip
+        WHERE s.metres <= r.radius OR p.category = ANY($9) AND (
+            s.own_authors >= $4 AND s.metres <= trip.metres
             OR $8 AND s.own_authors >= $13 AND s.own_authors >= $14 * c.own_authors
-                AND s.metres <= $15
+                AND s.metres <= LEAST($15, trip.metres)
         ) OR (c.city, p.id) IN (SELECT * FROM unnest($16::text[], $17::int[]))
         ORDER BY c.city_authors DESC, c.city, s.authors DESC, p.id
         "#,
@@ -824,7 +861,11 @@ async fn place_rows(
         .bind(THIN_DAY_TRIP_SHARE)
         .bind(THIN_DAY_TRIP_RADIUS_M)
         .bind(famous_of)
-        .bind(famous);
+        .bind(famous)
+        .bind(&DOMESTIC_COUNTRIES[..])
+        .bind(radius_of)
+        .bind(radii)
+        .bind(DOMESTIC_DAY_TRIP_RADIUS_M);
     let rows = if is_thin {
         // Postgres expects far too many rows and would compile the query, which takes most of the
         // time.

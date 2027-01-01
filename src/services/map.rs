@@ -20,9 +20,9 @@ use crate::{
     error::{AppError, AppResult},
     services::{
         city::{
-            choose, listed_cities, match_of, overview, reasons, spellings, status, with_sql,
-            Center, Match, PlaceRow, View, AUTHOR_SQL, CITY_RADIUS_M, COMPANIONS_SQL,
-            COMPANION_KNOWN_SQL, SIGHT_CATEGORIES,
+            choose, city_radius_m, listed_cities, match_of, overview, reasons, spellings, status,
+            with_sql, Center, Match, PlaceRow, View, AUTHOR_SQL, CITY_RADIUS_M, COMPANIONS_SQL,
+            COMPANION_KNOWN_SQL, DOMESTIC_COUNTRIES, SIGHT_CATEGORIES,
         },
         fact,
         place::PLACE_LINES_SQL,
@@ -58,8 +58,6 @@ const MIN_CELL: f64 = 0.5;
 const MAX_NAMED_KM: f64 = 200.0;
 /// The middle of a city is no farther away from the middle of a map with its name.
 const IN_CITY_KM: f64 = 20.0;
-/// The same for the places of its lists, when no other known area is closer
-const IN_CITY_REACH_KM: f64 = CITY_RADIUS_M / 1000.0;
 const IN_REGION_KM: f64 = 25.0;
 
 /// Powers of two that a view has along its longer side: 16 to 32 steps to round to, and 8 to 16
@@ -306,7 +304,9 @@ impl MapIndex {
         others.retain(|p| {
             let near_city = || {
                 let mut rich = cities.iter().filter(|city| !city.is_thin);
-                rich.any(|c| distance_km((c.lat, c.lng), (p.lat, p.lng)) * 1000.0 <= CITY_RADIUS_M)
+                rich.any(|c| {
+                    distance_km((c.lat, c.lng), (p.lat, p.lng)) * 1000.0 <= city_radius_m(&c.name)
+                })
             };
             let is_sight = SIGHT_CATEGORIES.contains(&p.category.as_str());
             let min_authors = if p.authors < MIN_AUTHORS && is_sight && !near_city() {
@@ -359,7 +359,8 @@ impl MapIndex {
         let known = region(true);
         if let Some((km, city)) = city {
             let is_nearest = known.as_ref().is_none_or(|(other, _)| km <= *other);
-            if km <= IN_CITY_KM || (km <= IN_CITY_REACH_KM && is_nearest) {
+            // Also as far as the places of its lists are, when no other known area is closer.
+            if km <= IN_CITY_KM || (km * 1000.0 <= city_radius_m(&city.name) && is_nearest) {
                 return Some((&city.name, Some(city)));
             }
         }
@@ -451,6 +452,7 @@ async fn all_places(db: &PgPool, regions: &[Region]) -> AppResult<Vec<PlaceRow>>
         r#"
         WITH article AS MATERIALIZED (
             SELECT a.id, ({AUTHOR_SQL}) COLLATE "C" AS author, {COMPANIONS_SQL} AS who,
+                COALESCE(a.country[1] = ANY($9), FALSE) AS is_domestic,
                 {COMPANION_KNOWN_SQL} AS known, COALESCE(cardinality(a.city), 0) AS cities
             FROM tb_article_metadata a
         ), visit AS MATERIALIZED (
@@ -484,9 +486,10 @@ async fn all_places(db: &PgPool, regions: &[Region]) -> AppResult<Vec<PlaceRow>>
                 count(DISTINCT v.author) AS authors,
                 count(DISTINCT v.author) FILTER (WHERE v.known) AS known,
                 {with_whom} AS with_whom,
-                COALESCE(bool_or(v.has_reason), FALSE) AS has_reason
+                COALESCE(bool_or(v.has_reason), FALSE) AS has_reason,
+                2 * count(*) FILTER (WHERE v.is_domestic) > count(*) AS is_domestic
             FROM (
-                SELECT visit.place_id, visit.has_reason, a.author, a.who, a.known
+                SELECT visit.place_id, visit.has_reason, a.author, a.who, a.known, a.is_domestic
                 FROM near
                 JOIN visit USING (article_id, place_id)
                 JOIN article a ON a.id = near.article_id
@@ -498,7 +501,7 @@ async fn all_places(db: &PgPool, regions: &[Region]) -> AppResult<Vec<PlaceRow>>
             '{{}}'::bigint[] AS city_with,
             p.id, p.name, p.category, p.name_norm, ST_Y(p.geom) AS lat, ST_X(p.geom) AS lng,
             s.authors, s.known, s.with_whom AS "with", s.has_reason, line.line, today.status,
-            FALSE AS is_thin, FALSE AS is_main_sight, NULL::float8 AS day_trip_km
+            FALSE AS is_thin, FALSE AS is_main_sight, NULL::float8 AS day_trip_km, s.is_domestic
         FROM stat s
         JOIN tb_place p ON p.id = s.place_id
         LEFT JOIN {PLACE_LINES_SQL} AS line ON line.place_id = p.id
@@ -516,6 +519,7 @@ async fn all_places(db: &PgPool, regions: &[Region]) -> AppResult<Vec<PlaceRow>>
     .bind(MAX_SIGHT_LINK_M)
     .bind(MAX_LINK_M)
     .bind(&SIGHT_CATEGORIES[..])
+    .bind(&DOMESTIC_COUNTRIES[..])
     .fetch_all(&mut *tx)
     .await
     .context("전체 장소 집계 중 오류가 발생했습니다.")?;

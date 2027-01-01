@@ -187,11 +187,14 @@ async fn a_city_of_the_home_country_changes_no_city_abroad(db: PgPool) {
 
 #[sqlx::test(migrations = "./migrations")]
 async fn a_thin_city_of_the_home_country_has_no_longer_day_trips(db: PgPool) {
+    // Two in the middle, or the middle would be a day trip.
     place(&db, 1, "Harbor", "관광명소", 0.0).await;
+    place(&db, 2, "Temple", "관광명소", 0.0).await;
     place(&db, 111, "Far 111", "관광명소", 111.0).await;
     place(&db, 131, "Far 131", "관광명소", 131.0).await;
-    visits(&db, "마을", "대만", 2, &[1]).await;
-    visits(&db, "마을", "대만", 3, &[1, 111, 131]).await;
+    // The same people: five name the middle, three of them also the far sights.
+    visits(&db, "마을", "대만", 5, &[1, 2]).await;
+    visits(&db, "마을", "대만", 3, &[111, 131]).await;
 
     assert_eq!(top(&db, "마을").await.1, [111, 131]);
     move_to(&db, "마을", "한국").await;
@@ -202,7 +205,8 @@ async fn a_thin_city_of_the_home_country_has_no_longer_day_trips(db: PgPool) {
 async fn the_map_leaves_out_facilities_between_the_cities_of_the_home_country(db: PgPool) {
     place(&db, 1, "시외버스 터미널", "기타", 0.0).await;
     place(&db, 2, "Lake", "관광명소", 0.0).await;
-    visits(&db, "마을", "대만", 2, &[1, 2]).await;
+    // The same people: five name the middle, three of them also the far sights.
+    visits(&db, "마을", "대만", 5, &[1, 2]).await;
     let view = "/v1/map/picks?north=25.1&south=24.9&east=121.1&west=120.9";
 
     assert_eq!(get(&db, view).await["total"], 2);

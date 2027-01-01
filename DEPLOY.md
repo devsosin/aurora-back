@@ -1,13 +1,13 @@
 # 배포
 
-이미지는 GitHub Actions 가 만들어 `ghcr.io/devsosin/aurora-back` 에 올리고, 서버는 받기만 한다.
+이미지는 GitHub Actions 의 `Deploy` 워크플로가 만들어 `ghcr.io/devsosin/aurora-back` 에 올리고, 서버는 받기만 한다.
 
 | 태그 | 뜻 |
 |---|---|
-| `<커밋 SHA 40자>` | `main` 의 그 커밋. CI 를 통과하면 올라가고 바뀌지 않는다. amd64 와 arm64 를 모두 담는다 |
+| `<커밋 SHA 40자>` | `main` 의 그 커밋. `Deploy` 워크플로에서 검사를 통과하면 올라가고 바뀌지 않는다. amd64 와 arm64 를 모두 담는다 |
 | `production` | 운영에 쓰는 이미지. `Deploy` 워크플로만 옮긴다. 서버의 compose 파일은 이 태그를 쓴다 |
 
-`main` 에 병합해도 배포되지 않는다. **배포하면 새 마이그레이션이 운영 DB 에 적용되므로** 사람이 직접 시작한다.
+`main` 에 병합해도 GitHub 에서는 아무것도 돌지 않고 배포되지 않는다. **배포하면 새 마이그레이션이 운영 DB 에 적용되므로** 사람이 직접 시작한다.
 
 서버에 레지스트리 토큰은 필요 없다. 저장소와 이미지가 공개라서 로그인 없이 받는다. 이미지에는 비밀값이 없고, 설정은 서버의 환경변수로만 넣는다.
 
@@ -24,6 +24,8 @@
    ```bash
    gh workflow run deploy.yml -R devsosin/aurora-back -f sha=<커밋 SHA 40자>
    ```
+
+   그 SHA 의 이미지가 없으면 먼저 검사(fmt, clippy, 테스트), amd64 와 arm64 이미지 빌드와 smoke test, 이미지 올리기를 하고, 하나라도 실패하면 배포하지 않는다. 이미지가 있으면(되돌리기 등) 검사와 빌드 없이 `production` 태그만 옮긴다. `main` 에 없는 SHA 는 바로 실패한다.
 
 3. `DEPLOY_OVER_SSH` 를 켜지 않았으면 서버에서 직접 받는다.
 

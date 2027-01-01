@@ -1,6 +1,8 @@
 # Started by a person only: a deploy also migrates the production database.
-# Moves the :production tag to the chosen image, then replaces the service on the server.
-# Going back is the same run with an older commit SHA. Settings and server setup: DEPLOY.md
+# If the commit has no image yet, checks it, then builds and publishes the image. Then moves the
+# :production tag to that image and replaces the service on the server.
+# Going back is the same run with an older commit SHA: its image exists, so only the tag moves.
+# Settings and server setup: DEPLOY.md
 name: Deploy
 run-name: Deploy ${{ inputs.sha }}
 
@@ -8,12 +10,10 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: Full commit SHA on main whose image to run (an older one to go back)
+        description: Full commit SHA on main to run (an older one to go back)
         required: true
 
-permissions:
-  contents: read
-  packages: write
+permissions: {}
 
 concurrency:
   group: deploy
@@ -23,20 +23,148 @@ env:
   SHA: ${{ inputs.sha }}
 
 jobs:
-  deploy:
+  prepare:
     runs-on: ubuntu-latest
-    environment: production
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.image.outputs.build }}
     steps:
-      - name: Check the SHA
+      - name: Check the form of the SHA
         run: |
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Enter the full 40-character commit SHA"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check that the commit is on main
+        run: git merge-base --is-ancestor "$SHA" origin/main || { echo "::error::The commit is not on main"; exit 1; }
+      # Only a clear "not there" builds: a published tag must not be replaced because of an outage.
+      - name: Look for the image
+        id: image
+        run: |
+          name=${IMAGE#ghcr.io/}
+          # The package is public: this token is for anyone and only reads.
+          token=$(curl -fsS --retry 3 "https://ghcr.io/token?scope=repository:$name:pull" | jq -er .token)
+          status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+            "https://ghcr.io/v2/$name/manifests/$SHA")
+          case $status in
+            200) echo build=false >> "$GITHUB_OUTPUT" ;;
+            404) echo build=true >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Could not look up the image: HTTP $status"; exit 1 ;;
+          esac
+
+  check:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      # Version and components come from rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  # Builds, starts and pushes the image of each architecture.
+  image:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ inputs.sha }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          provenance: false
+          tags: ${{ env.IMAGE }}:${{ env.TAG }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ inputs.sha }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+      # The PostGIS image used by the smoke test exists for amd64 only.
+      - uses: docker/setup-qemu-action@v4
+        if: matrix.arch == 'arm64'
+        with:
+          platforms: amd64
+      - run: scripts/smoke-image.sh "$IMAGE:$TAG"
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - run: docker push "$IMAGE:$TAG"
+
+  # One tag per commit that works on both architectures.
+  publish:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - run: docker buildx imagetools create -t "$IMAGE:$SHA" "$IMAGE:$SHA-amd64" "$IMAGE:$SHA-arm64"
+
+  deploy:
+    needs: [prepare, publish]
+    # Without a status function a skipped job above would skip this one too.
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.publish.result == 'success' || needs.prepare.outputs.build == 'false')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    environment: production
+    steps:
       - uses: actions/checkout@v4
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      # Fails if there is no image for this commit.
       - name: Move the production tag
         run: docker buildx imagetools create -t "$IMAGE:production" "$IMAGE:$SHA"
 

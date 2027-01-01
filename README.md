@@ -99,6 +99,6 @@ To call `cargo test` yourself, set `DATABASE_URL` to a PostGIS database whose us
 
 ## Deployment
 
-Images are built by CI and published to `ghcr.io/devsosin/aurora-back`. Deploying and going back: [DEPLOY.md](DEPLOY.md).
+Nothing runs on GitHub for a pull request or a push: run `scripts/verify.sh` yourself. The `Deploy` workflow, started by a person, checks the commit, builds the image if there is none and publishes it to `ghcr.io/devsosin/aurora-back`. Deploying and going back: [DEPLOY.md](DEPLOY.md).
 
 Check the image locally: `scripts/verify.sh --only image`.

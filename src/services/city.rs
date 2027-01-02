@@ -46,8 +46,9 @@ const MIN_FILL_AUTHORS: i64 = 2;
 /// trips. See `city_radius_m`.
 pub(super) const CITY_RADIUS_M: f64 = 40_000.0;
 /// Cities whose shape `CITY_RADIUS_M` does not fit, with their own radius. 제주 is a whole island:
-/// 성산일출봉 and 우도 are about 40 km from the middle of its places.
-const OWN_RADII: [(&str, f64); 1] = [("제주", 60_000.0)];
+/// 성산일출봉 and 우도 are about 40 km from the middle of its places. Around 서울, 인천 and 수원 are
+/// within 40 km but are cities of their own. 속초 has 양양 and 고성: 통일전망타워 is 47 km away.
+const OWN_RADII: [(&str, f64); 3] = [("제주", 60_000.0), ("서울", 20_000.0), ("속초", 50_000.0)];
 /// As the articles write the home country. Its cities have their own `DOMESTIC_` rules.
 pub(super) const DOMESTIC_COUNTRIES: [&str; 2] = ["한국", "대한민국"];
 /// The same for a main sight: one that this share of the authors who wrote about this city only

@@ -42,6 +42,8 @@ const MIN_VIEW_AUTHORS: i64 = 25;
 const MIN_VIEW_PLACES: usize = 8;
 /// Authors a place needs to fill the chosen list of a thin city.
 const MIN_FILL_AUTHORS: i64 = 2;
+/// Authors a restaurant or cafe needs to fill a short list of `FOOD_THEMES`, in any city.
+const MIN_FOOD_FILL_AUTHORS: i64 = 3;
 /// Places farther from the middle of the city are none of its own. Its lists have them only as day
 /// trips. See `city_radius_m`.
 pub(super) const CITY_RADIUS_M: f64 = 40_000.0;
@@ -530,6 +532,11 @@ impl PlaceRow {
             .find(|chain| self.name_norm.contains(chain))
     }
 
+    /// Whether a list has room for only one of the two: the same place or chain.
+    fn is_same(&self, other: &PlaceRow) -> bool {
+        self.id == other.id || (self.chain().is_some() && self.chain() == other.chain())
+    }
+
     /// Whether one goes there for an errand and not for the place itself.
     pub(super) fn is_facility(&self) -> bool {
         let name = &self.name_norm;
@@ -922,10 +929,16 @@ fn theme_counts(
             .iter()
             .copied()
             .filter(|p| themes_of[&p.id].iter().any(is_sure));
-        let of_theme: Vec<_> = of_theme.collect();
+        let mut of_theme: Vec<_> = of_theme.collect();
+        let chosen = if theme::FOOD_THEMES.contains(&name) {
+            of_theme.retain(|p| p.day_trip_km.is_none());
+            choose_food(view, &of_theme, &HashMap::new())
+        } else {
+            choose(view, &of_theme, &HashMap::new())
+        };
         ThemeCount {
             name,
-            place_count: choose(view, &of_theme, &HashMap::new()).len(),
+            place_count: chosen.len(),
         }
     };
     theme::THEMES.map(count).into()
@@ -950,9 +963,6 @@ pub(super) fn choose<'a>(
     let is_thin = places.first().is_some_and(|p| p.is_thin);
     if view == View::Top && is_thin {
         for place in pass(view, &places, themed, MIN_FILL_AUTHORS) {
-            let is_same = |other: &&PlaceRow| {
-                other.id == place.id || (place.chain().is_some() && other.chain() == place.chain())
-            };
             let is_day_trip = place.day_trip_km.is_some();
             let has_room = if is_day_trip {
                 chosen.len() < MAX_PICKS && has_room_for_trip(&chosen, place)
@@ -960,9 +970,36 @@ pub(super) fn choose<'a>(
                 let of_city = chosen.iter().filter(|p| p.day_trip_km.is_none());
                 of_city.count() < MIN_VIEW_PLACES && chosen.len() < MAX_PICKS
             };
-            if has_room && !chosen.iter().any(is_same) {
+            if has_room && !chosen.iter().any(|other| other.is_same(place)) {
                 chosen.push(place);
             }
+        }
+    }
+    chosen
+}
+
+/// `choose` for `FOOD_THEMES`. In `top`, a list shorter than `MIN_VIEW_PLACES` is filled up with
+/// restaurants and cafes that fewer people name, those with a line first.
+fn choose_food<'a>(
+    view: View,
+    places: &[&'a PlaceRow],
+    themed: &HashMap<i32, Match>,
+) -> Vec<&'a PlaceRow> {
+    let mut chosen = choose(view, places, themed);
+    if view != View::Top || chosen.len() >= MIN_VIEW_PLACES {
+        return chosen;
+    }
+    let mut more: Vec<_> = places
+        .iter()
+        .copied()
+        .filter(|p| FOOD_CATEGORIES.contains(&p.category.as_str()))
+        .filter(|p| p.has_reason && p.authors >= MIN_FOOD_FILL_AUTHORS)
+        .collect();
+    // Stable: `places` has the most authors first.
+    more.sort_by_key(|p| p.line.is_none());
+    for place in more {
+        if chosen.len() < MIN_VIEW_PLACES && !chosen.iter().any(|other| other.is_same(place)) {
+            chosen.push(place);
         }
     }
     chosen
@@ -1284,6 +1321,18 @@ pub async fn get_city_picks(
         _ => vec![],
     };
 
+    // To eat, one does not go to the sights of another city.
+    let is_food = !themes.is_empty()
+        && themes
+            .iter()
+            .all(|theme| theme::FOOD_THEMES.contains(&theme.as_str()));
+    if is_food {
+        places.retain(|p| p.day_trip_km.is_none());
+        for group in &mut seasonal {
+            group.places.retain(|(_, p)| p.day_trip_km.is_none());
+        }
+    }
+
     // Asked themes that a place surely has, and those that it may have: only for later pages.
     let (mut sure, mut maybe) = (HashMap::new(), HashMap::new());
     if !themes.is_empty() {
@@ -1305,7 +1354,11 @@ pub async fn get_city_picks(
         .copied()
         .filter(|p| themes.is_empty() || sure[&p.id].0 > 0)
         .collect();
-    let picks = choose(view, &sure_places, &sure);
+    let picks = if is_food {
+        choose_food(view, &sure_places, &sure)
+    } else {
+        choose(view, &sure_places, &sure)
+    };
     let total = places.len();
     let chosen = picks.len();
     let shown: Vec<&PlaceRow> = if page == 0 {

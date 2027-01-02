@@ -17,7 +17,7 @@ const FRIENDS: &str = "친구";
 const WITH_FRIENDS: [i64; 9] = [0, 1, 2, 3, 4, 5, 5, 5, 6];
 
 async fn run(db: &PgPool, sql: &str) {
-    sqlx::query(sql).execute(db).await.unwrap();
+    sqlx::raw_sql(sql).execute(db).await.unwrap();
 }
 
 async fn place(db: &PgPool, id: i32, name: &str, category: &str, lng: f64) {
@@ -677,6 +677,159 @@ async fn themes_filter_places(db: PgPool) {
     let detail = get(&db, "/v1/places/1").await;
     assert_eq!(detail["themes"][1]["name"], "야경/도시");
     assert_eq!(detail["themes"][1]["score"], 2);
+}
+
+/// Names place `id` in articles of `authors` people about the city only.
+async fn named_by(db: &PgPool, id: i32, authors: i32) {
+    for i in 0..authors {
+        article(db, &format!("p{i}"), None, &["타이베이"], &[id]).await;
+    }
+}
+
+async fn line(db: &PgPool, id: i32) {
+    run(
+        db,
+        &format!(
+            "INSERT INTO tb_place_line (place_id, line, batch_id, decided_by)
+             VALUES ({id}, 'Line {id}', 'a', 'test')"
+        ),
+    )
+    .await;
+}
+
+fn count(body: &Value, theme: &str) -> i64 {
+    let themes = body["themes"].as_array().unwrap();
+    let theme = themes.iter().find(|t| t["name"] == theme).unwrap();
+    theme["placeCount"].as_i64().unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_short_list_of_food_is_filled_up_to_eight(db: PgPool) {
+    seed(&db).await;
+    // Restaurant 30 is enough for the list. 31 to 39 have three or four authors, 40 has two.
+    let authors = [5, 3, 4, 3, 4, 3, 3, 3, 3, 4, 2];
+    for (id, authors) in (30..).zip(authors) {
+        place(&db, id, &format!("Noodles {id}"), "식당", 121.5).await;
+        named_by(&db, id, authors).await;
+    }
+    for id in [33, 37, 39, 40] {
+        line(&db, id).await;
+    }
+    // Closed, with the most authors and a line.
+    place(&db, 41, "Closed", "식당", 121.5).await;
+    named_by(&db, 41, 4).await;
+    line(&db, 41).await;
+    run(
+        &db,
+        "INSERT INTO tb_place_fact (place_id, kind, text, source_url, source_label, source_kind,
+             checked_on, recheck_on, batch_id, decided_by)
+         VALUES (41, 'closed', 'Closed', 'https://example.com', 'Source', 'official',
+             '2026-12-01', '2027-12-01', 'a', 'test')",
+    )
+    .await;
+    place(&db, 50_001, "Coffee", "카페", 121.5).await;
+    named_by(&db, 50_001, 3).await;
+    // A run with any place counts the themes. Those of the others come from their category.
+    place(&db, 50_002, "Square", "기타", 121.5).await;
+    named_by(&db, 50_002, 1).await;
+    run(
+        &db,
+        "INSERT INTO tb_place_theme_run (id, rules, is_active) VALUES (1, 'test', TRUE);
+         INSERT INTO tb_place_theme VALUES (1, 50002, NULL, 0, 0, '{}')",
+    )
+    .await;
+
+    // Those with a line, then the others, each by authors.
+    let food = picks(&db, "themes=식도락").await;
+    assert_eq!(ids(&food), [30, 39, 33, 37, 32, 34, 31, 35]);
+    assert_eq!(food["total"], 11);
+    assert_eq!(food["hasMore"], true);
+    assert_eq!(count(&food, "식도락"), 8);
+    let more = |page: i32| {
+        let db = db.clone();
+        async move { picks(&db, &format!("themes=식도락&pageSize=2&page={page}")).await }
+    };
+    let (one, two) = (more(1).await, more(2).await);
+    assert_eq!((ids(&one), &one["hasMore"]), (vec![36, 38], &true.into()));
+    assert_eq!((ids(&two), &two["hasMore"]), (vec![40], &false.into()));
+
+    assert_eq!(ids(&picks(&db, "themes=카페투어").await), [50_001]);
+    // A list of eight or more is not filled, and neither are the other themes and views.
+    place(&db, 42, "Small sight", "관광명소", 121.5).await;
+    place(&db, 43, "Small shop", "쇼핑몰", 121.5).await;
+    for id in [42, 43] {
+        named_by(&db, id, 4).await;
+    }
+    assert_eq!(ids(&picks(&db, "themes=쇼핑").await), [0; 0]);
+    let sights = ids(&picks(&db, "themes=관광/명소").await);
+    assert_eq!(sights, [9, 6, 7, 8, 5, 4, 3, 2, 1]);
+    assert_eq!(ids(&picks(&db, "view=first&themes=식도락").await), [30]);
+    assert_eq!(ids(&picks(&db, "themes=식도락,쇼핑").await), [30]);
+    for id in 31..=37 {
+        for i in 5..8 {
+            article(&db, &format!("p{i}"), None, &["타이베이"], &[id]).await;
+        }
+    }
+    let full = ids(&picks(&db, "themes=식도락").await);
+    assert_eq!(full.len(), 8);
+    assert!(!full.contains(&39), "{full:?}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_filled_list_of_food_has_one_branch_of_a_chain(db: PgPool) {
+    seed(&db).await;
+    let cafes = [
+        (30, "콩카페 A점", 5),
+        (31, "콩카페 B점", 4),
+        (32, "Coffee", 3),
+    ];
+    for (id, name, authors) in cafes {
+        place(&db, id, name, "카페", 121.5).await;
+        named_by(&db, id, authors).await;
+    }
+    assert_eq!(ids(&picks(&db, "themes=카페투어").await), [30, 32]);
+    assert_eq!(ids(&picks(&db, "themes=카페투어&page=1").await), [31]);
+}
+
+/// One degree of longitude is 101 km here.
+#[sqlx::test(migrations = "./migrations")]
+async fn lists_of_food_have_no_sight_of_another_city(db: PgPool) {
+    seed(&db).await;
+    run(
+        &db,
+        "INSERT INTO tb_theme (id, name) VALUES (1, '식도락'), (2, '관광/명소'), (3, '카페투어');
+         INSERT INTO tb_place_theme_run (id, rules, is_active) VALUES (1, 'test', TRUE)",
+    )
+    .await;
+    // A market in the city, two temples of another one, surely and maybe a place to eat.
+    for (id, lng, score) in [(30, 121.5, 3), (31, 122.5, 3), (32, 122.5, 1)] {
+        place(&db, id, &format!("Sight {id}"), "관광명소", lng).await;
+        named_by(&db, id, 6).await;
+        for (theme, score) in [(1, score), (2, 3), (3, score)] {
+            let row =
+                format!("INSERT INTO tb_place_theme VALUES (1, {id}, {theme}, {score}, 6, '{{}}')");
+            run(&db, &row).await;
+        }
+    }
+    for theme in ["식도락", "카페투어", "식도락,카페투어"] {
+        let food = picks(&db, &format!("themes={theme}")).await;
+        assert_eq!(ids(&food), [30], "{theme}");
+        assert_eq!(food["total"], 1);
+        assert_eq!(food["hasMore"], false);
+        assert_eq!(
+            ids(&picks(&db, &format!("themes={theme}&page=1")).await),
+            [0; 0]
+        );
+    }
+    let sights = picks(&db, "themes=관광/명소").await;
+    assert_eq!(count(&sights, "식도락"), 1);
+    for query in ["", "themes=관광/명소", "themes=식도락,관광/명소"] {
+        let listed = ids(&picks(&db, query).await);
+        assert!(
+            listed.contains(&31) && listed.contains(&32),
+            "{query}: {listed:?}"
+        );
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]

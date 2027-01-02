@@ -25,6 +25,9 @@ pub const THEMES: [&str; 9] = [
     "카페투어",
 ];
 
+/// The themes about eating and drinking, whose lists are about the city itself.
+pub const FOOD_THEMES: [&str; 2] = ["식도락", "카페투어"];
+
 /// Score from which a place is one of that theme.
 pub const MIN_SCORE: i16 = 2;
 const CATEGORY_SCORE: i16 = 3;

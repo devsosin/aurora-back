@@ -167,6 +167,29 @@ async fn jeju_reaches_farther(db: PgPool) {
     assert_eq!(get(&db, &at(50.0)).await["center"]["city"], Value::Null);
 }
 
+/// The day trips of a city with sights this far from its middle.
+async fn trips_of(db: &PgPool, city: &str, far: [i32; 2]) -> Vec<i64> {
+    for id in 1..=8 {
+        place(db, id, &format!("Sight {id}"), "관광명소", 0.0).await;
+    }
+    for km in far {
+        place(db, km, &format!("Far {km}"), "관광명소", f64::from(km)).await;
+    }
+    let all: Vec<i32> = (1..=8).chain(far).collect();
+    visits(db, city, "한국", 10, &all).await;
+    top(db, city).await.1
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn seoul_reaches_less_far(db: PgPool) {
+    assert_eq!(trips_of(&db, "서울", [19, 21]).await, [21]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn sokcho_reaches_farther(db: PgPool) {
+    assert_eq!(trips_of(&db, "속초", [47, 51]).await, [51]);
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn a_city_of_the_home_country_changes_no_city_abroad(db: PgPool) {
     seed(&db, "타이베이", "대만").await;
